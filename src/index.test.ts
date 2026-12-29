@@ -117,9 +117,9 @@ type OpenAILogin = {
 // A ChatGPT sign-in as OpenCode saves it.
 const chatgpt = (
   id: string,
-  options: { email?: string; expires?: number; method?: string; unreadable?: boolean; metadata?: Record<string, unknown> } = {},
+  options: { email?: string; expires?: number; method?: string; unreadable?: boolean; metadata?: Record<string, unknown>; label?: string } = {},
 ): OpenAILogin => ({
-  connection: { type: "credential", id, label: id.toUpperCase(), method: "oauth" },
+  connection: { type: "credential", id, label: options.label ?? id.toUpperCase(), method: "oauth" },
   value: {
     type: "oauth",
     methodID: options.method ?? "chatgpt-browser",
@@ -744,7 +744,7 @@ const listed = async (rpc: Record<string, (input: any) => Promise<any>>) =>
   ])
 
 test("a ChatGPT sign-in is listed after the Claude accounts with its plan usage", async () => {
-  const { ctx, rpc } = fakeContext([], "", [login("work")], new Map(), [chatgpt("cred_a", { email: "marc@example.com" })])
+  const { ctx, rpc } = fakeContext([], "", [login("work")], new Map(), [chatgpt("cred_a", { email: "marc@example.com", label: "OpenAI" })])
   await plugin.setup(ctx)
 
   assert.deepEqual(await listed(rpc), [
@@ -810,8 +810,8 @@ test("a ChatGPT refusal says why and is not asked again within five minutes", as
 test("a login that cannot be read is left out without hiding the others", async () => {
   const openai = [
     chatgpt("cred_u", { unreadable: true }),
-    chatgpt("cred_1", { email: "marc@a.com" }),
-    chatgpt("cred_2", { email: "marc@b.com" }),
+    chatgpt("cred_1", { email: "marc@a.com", label: "OpenAI" }),
+    chatgpt("cred_2", { email: "marc@b.com", label: "OpenAI" }),
   ]
   const { ctx, rpc } = fakeContext([], "", [login("solo")], new Map(), openai)
   await plugin.setup(ctx)
@@ -822,13 +822,13 @@ test("a login that cannot be read is left out without hiding the others", async 
 })
 
 test("account_status adds a usage table under openai", async () => {
-  const { ctx, tools } = fakeContext([], "", [], new Map(), [chatgpt("cred_a", { email: "marc@example.com" })])
+  const { ctx, tools } = fakeContext([], "", [], new Map(), [chatgpt("cred_a", { email: "marc@example.com", label: "OpenAI" })])
   await plugin.setup(ctx)
 
   const status = (await tools.get("account_status")!({})).content
   assert.match(
     status,
-    /\*\*openai\*\*\n\n- CRED_A \(`cred_a`\) · active\n\n\| Account \| 5h \| 7d \|\n\| --- \| --- \| --- \|\n\| \*\*marc\*\* \(active\) \| 12% · resets in 1h \| 31% · resets in 3d 2h \|/,
+    /\*\*openai\*\*\n\n- OpenAI \(`cred_a`\) · active\n\n\| Account \| 5h \| 7d \|\n\| --- \| --- \| --- \|\n\| \*\*marc\*\* \(active\) \| 12% · resets in 1h \| 31% · resets in 3d 2h \|/,
   )
 })
 
@@ -844,7 +844,7 @@ test("the usage RPC's switch activates a Codex account by id", async () => {
 
 // A "Sign in with ChatGPT" login: its token only works for api.openai.com and carries no email, its metadata does.
 const shared = (id: string) =>
-  chatgpt(id, { method: "chatgpt-token-sharing", metadata: { clientID: "client", scopes: [], email: "marc@example.com" } })
+  chatgpt(id, { label: "OpenAI", method: "chatgpt-token-sharing", metadata: { clientID: "client", scopes: [], email: "marc@example.com" } })
 
 test("a Sign in with ChatGPT login is named by its email, points to ChatGPT's usage page and is not asked", async () => {
   const { ctx, rpc } = fakeContext([], "", [], new Map(), [shared("cred_s")])
@@ -865,4 +865,12 @@ test("account_status points a Sign in with ChatGPT login to ChatGPT's usage page
 
   const status = (await tools.get("account_status")!({})).content
   assert.match(status, /\| \*\*marc\*\* \(active\) \|\n\n- \*\*marc\*\*: usage only at https:\/\/chatgpt\.com\/settings\/usage$/)
+})
+
+test("a login renamed in OpenCode keeps the name it was given", async () => {
+  const openai = [chatgpt("cred_r", { email: "x7relay@example.com", label: "Sandra" }), shared("cred_s")]
+  const { ctx, rpc } = fakeContext([], "", [], new Map(), openai)
+  await plugin.setup(ctx)
+
+  assert.deepEqual((await rpc.usage({})).accounts.map((account: any) => account.name), ["Sandra", "marc"])
 })
