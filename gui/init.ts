@@ -2,8 +2,9 @@ import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
 
 type Limit = { label: string; percent: number; resetsAt?: number }
-// `error` says why the limits are not current; they are then the last ones known, or none.
-type Account = { folder: string; name: string; pinned: boolean; fetchedAt?: number; error?: string; limits: Limit[] }
+// `chat` marks the account the chat asked for uses. `error` says why the limits are not current; they are then the
+// last ones known, or none.
+type Account = { folder: string; name: string; pinned: boolean; chat: boolean; fetchedAt?: number; error?: string; limits: Limit[] }
 
 const RPC = "multi-account"
 const MINUTE = 60_000
@@ -24,13 +25,20 @@ export default plugin.defineWindow((ctx) => {
   // Keyed by project folder: each has its own provider config and its own copy of the server plugin, pin included.
   const usage = new Map<string, Account[]>()
   const unanswered = new Map<string, string>()
+  // Keyed by chat, a folder's draft being one: the folder of the account it uses, and when that was last asked.
+  const chatAccount = new Map<string, string>()
   const askedAt = new Map<string, number>()
+  const chatKey = (directory: string, sessionId?: string) => `${directory}:${sessionId ?? ""}`
 
-  const refresh = async (directory?: string) => {
+  const refresh = async (directory?: string, sessionId?: string) => {
     if (!directory) return
-    askedAt.set(directory, Date.now())
+    const chat = chatKey(directory, sessionId)
+    askedAt.set(chat, Date.now())
     // RpcAsync resolves with the HTTP answer, which wraps the method's result in `output`.
-    const ask = () => Server.RpcAsync<{ output?: { accounts: Account[] }; type?: string }>(RPC, "usage", {}, { directory })
+    const ask = () =>
+      Server.RpcAsync<{ output?: { accounts: Account[] }; type?: string }>(RPC, "usage", sessionId ? { sessionID: sessionId } : {}, {
+        directory,
+      })
     let res = await ask()
     // The first call into a folder the server has not opened yet only starts the plugin there.
     if (!res.ok) {
@@ -38,7 +46,11 @@ export default plugin.defineWindow((ctx) => {
       res = await ask()
     }
     if (res.ok && res.json?.output) {
-      usage.set(directory, res.json.output.accounts)
+      const accounts = res.json.output.accounts
+      usage.set(directory, accounts)
+      const mine = accounts.filter((account) => account.chat)[0]
+      if (mine) chatAccount.set(chat, mine.folder)
+      else chatAccount.delete(chat)
       unanswered.delete(directory)
     } else if (res.json?.type !== "rpc.unavailable") {
       // `rpc.unavailable` is left out: a server without this plugin answers the same, and has nothing to show.
@@ -46,19 +58,20 @@ export default plugin.defineWindow((ctx) => {
     }
     changed.Fire()
   }
-  const refreshRouted = () => refresh(Sessions.Routed()?.directory)
+  const refreshRouted = () => refresh(Sessions.Routed()?.directory, Sessions.Routed()?.id)
 
   // For render callbacks, which may not start a request themselves: asks after the render, at most once a minute.
-  const ensureFresh = (directory: string) => {
-    if (Date.now() - (askedAt.get(directory) ?? 0) < MINUTE) return
-    askedAt.set(directory, Date.now())
-    setTimeout(() => void refresh(directory), 0)
+  const ensureFresh = (directory: string, sessionId?: string) => {
+    const chat = chatKey(directory, sessionId)
+    if (Date.now() - (askedAt.get(chat) ?? 0) < MINUTE) return
+    askedAt.set(chat, Date.now())
+    setTimeout(() => void refresh(directory, sessionId), 0)
   }
 
-  const switchTo = async (account: string, directory: string) => {
+  const switchTo = async (account: string, directory: string, sessionId?: string) => {
     Popover.Close()
     await Server.RpcAsync(RPC, "switch", { account }, { directory })
-    await refresh(directory)
+    await refresh(directory, sessionId)
   }
 
   task.spawn(refreshRouted)
@@ -71,7 +84,8 @@ export default plugin.defineWindow((ctx) => {
 
   const age = (fetchedAt: number) => {
     const minutes = Math.round((Date.now() - fetchedAt) / MINUTE)
-    if (minutes < 5) return null
+    // The server asks Anthropic every five minutes, so only older figures are marked with their age.
+    if (minutes < 10) return null
     return minutes < 60 ? I18n.RelativeTime(-minutes, "minute") : I18n.RelativeTime(-Math.round(minutes / 60), "hour")
   }
 
@@ -102,13 +116,15 @@ export default plugin.defineWindow((ctx) => {
     ])
 
   // "◔ work 7d 52%": the fullest limit as a ring and a figure, both in the color of its level. Usage that could not
-  // be loaded shows a warning in the ring's place, and what was last known loses its color.
-  const chip = (account: Account) => {
+  // be loaded shows a warning in the ring's place, and what was last known loses its color. `mine` is the account the
+  // chat uses, whose name stands out.
+  const chip = (account: Account, mine: boolean) => {
     const top = fullest(account)
     const color = top && !account.error ? (`status-${level(top.percent)}` as const) : "text-weaker"
-    return ui.row({ key: account.folder, gap: 6, align: "center", help: account.error && `Not updated: ${account.error}` }, [
+    const help = account.error ? `Not updated: ${account.error}` : mine ? "This chat uses this account" : undefined
+    return ui.row({ key: account.folder, gap: 6, align: "center", help }, [
       account.error ? warning() : top ? ui.progressCircle({ percentage: top.percent, progress: color }) : null,
-      ui.text(account.name, { size: 13, color: account.pinned ? "text-strong" : "text-weak" }),
+      ui.text(account.name, { size: 13, color: mine ? "text-strong" : "text-weak" }),
       top ? ui.text(top.label, { size: 13, color: "text-weaker" }) : null,
       top ? ui.text(`${Math.round(top.percent)}%`, { size: 13, tabular: true, color }) : null,
     ])
@@ -120,11 +136,14 @@ export default plugin.defineWindow((ctx) => {
     render: (_view, props) => {
       const directory = props.directory
       if (!directory) return null
-      ensureFresh(directory)
+      const sessionId = props.sessionId
+      ensureFresh(directory, sessionId)
       const accounts = usage.get(directory) ?? []
       const problem = unanswered.get(directory)
       if (accounts.length === 0 && !problem) return null
-      const key = `usage-${props.sessionId ?? "draft"}`
+      // Until the chat's own account is known, a pinned one is it.
+      const mine = chatAccount.get(chatKey(directory, sessionId)) ?? accounts.filter((account) => account.pinned)[0]?.folder
+      const key = `usage-${sessionId ?? "draft"}`
       return ui.row({ w: "full" }, [
         ui.row(
           {
@@ -140,10 +159,11 @@ export default plugin.defineWindow((ctx) => {
             role: "button",
             label: "Claude account usage",
             focusable: true,
-            onPress: () => Popover.Toggle({ id: "usage", anchorKey: key, side: "top", gap: 6, data: { directory } }),
+            onPress: () => Popover.Toggle({ id: "usage", anchorKey: key, side: "top", gap: 6, data: { directory, sessionId } }),
           },
           [
-            ...[...accounts.filter((account) => account.pinned), ...accounts.filter((account) => !account.pinned)].map(chip),
+            ...accounts.filter((account) => account.folder === mine).map((account) => chip(account, true)),
+            ...accounts.filter((account) => account.folder !== mine).map((account) => chip(account, false)),
             problem
               ? ui.row({ key: "problem", gap: 6, align: "center" }, [
                   warning(),
@@ -156,13 +176,15 @@ export default plugin.defineWindow((ctx) => {
     },
   })
 
-  ctx.AddPopover<{ directory: string }>({
+  ctx.AddPopover<{ directory: string; sessionId?: string }>({
     id: "usage",
     render: (view, props) => {
       const directory = props.data?.directory
       if (!directory) return null
-      return view.Memo("menu", `${directory}:${changed.Version()}`, () => {
+      const sessionId = props.data?.sessionId
+      return view.Memo("menu", `${chatKey(directory, sessionId)}:${changed.Version()}`, () => {
         const accounts = usage.get(directory) ?? []
+        const mine = chatAccount.get(chatKey(directory, sessionId))
         const row = (account: string, children: (UiNode | null)[]) =>
           ui.col(
             {
@@ -173,7 +195,7 @@ export default plugin.defineWindow((ctx) => {
               radius: 6,
               hover: "surface-hover",
               cursor: "pointer",
-              onPress: () => void switchTo(account, directory),
+              onPress: () => void switchTo(account, directory, sessionId),
             },
             children,
           )
@@ -183,7 +205,11 @@ export default plugin.defineWindow((ctx) => {
           problem ? ui.row({ w: "full", pad: 8 }, [notice(`Usage could not be loaded: ${problem}`)]) : null,
           ...accounts.map((account) =>
             row(account.folder, [
-              heading(account.name, account.pinned && "pinned", account.fetchedAt ? age(account.fetchedAt) : "no usage data"),
+              heading(
+                account.name,
+                account.pinned ? "pinned" : account.folder === mine && "this chat",
+                account.fetchedAt ? age(account.fetchedAt) : "no usage data",
+              ),
               account.error ? notice(`Not updated: ${account.error}`) : null,
               ...account.limits.map(meter),
             ]),

@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { test } from "node:test"
+import { DatabaseSync } from "node:sqlite"
+import { test, type TestContext } from "node:test"
 import plugin from "./index.js"
 import { keychainService } from "./usage.js"
 
@@ -16,6 +17,36 @@ const HOME = mkdtempSync(join(tmpdir(), "multi-account-"))
 process.env.HOME = HOME
 delete process.env.CLAUDE_CONFIG_DIR
 
+// OpenCode's database, which holds the account each chat uses. It only exists in the tests that write one.
+process.env.XDG_DATA_HOME = join(HOME, "data")
+const DATABASE = join(HOME, "data", "opencode", "opencode.db")
+// The key prefix of the claude-agent provider's storage, copied from a real opencode.db.
+const CLAUDE_AGENT_STORE =
+  "plugin:006f00700065006e0063006f00640065002e00700072006f00760069006400650072002e0063006c0061007500640065002d006100670065006e0074:"
+
+// Writes what OpenCode records: per key, the account folder (under the home) as an absolute path.
+const record = (entries: Record<string, string>) => {
+  mkdirSync(join(HOME, "data", "opencode"), { recursive: true })
+  const db = new DatabaseSync(DATABASE)
+  db.exec("create table kv (key text primary key, value text not null)")
+  const put = db.prepare("insert into kv (key, value) values (?, ?)")
+  for (const [key, folder] of Object.entries(entries)) put.run(CLAUDE_AGENT_STORE + key, JSON.stringify(join(HOME, folder)))
+  db.close()
+}
+
+// Stands in for Claude Code: `auth login` signs the folder in, except a folder whose name ends in "refused".
+const CLAUDE = join(HOME, "claude")
+writeFileSync(
+  CLAUDE,
+  `#!/bin/sh
+[ "$1 $2" = "auth login" ] || exit 64
+case "$CLAUDE_CONFIG_DIR" in *refused) echo "Login failed: access denied" >&2; exit 1 ;; esac
+echo '{"claudeAiOauth":{"accessToken":"t","expiresAt":32503680000000}}' > "$CLAUDE_CONFIG_DIR/.credentials.json"
+`,
+  { mode: 0o755 },
+)
+process.env.OPENCODE_CLAUDE_PATH = CLAUDE
+
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
 
@@ -28,6 +59,16 @@ const login = (name: string, expiresAt = Date.now() + HOUR) => {
 
 const usageRequests: string[] = []
 let usageStatus = 200
+let usageHeaders: Record<string, string> = {}
+// Makes Anthropic answer the usage request with a 429 for the rest of a test.
+const refuse = (t: TestContext, retryAfter: string) => {
+  usageStatus = 429
+  usageHeaders = { "retry-after": retryAfter }
+  t.after(() => {
+    usageStatus = 200
+    usageHeaders = {}
+  })
+}
 const limit = (group: string, percent: number, resetsIn: number, model?: string) => ({
   kind: model ? `${group}_scoped` : group,
   group,
@@ -38,7 +79,7 @@ const limit = (group: string, percent: number, resetsIn: number, model?: string)
 globalThis.fetch = (async (url: string) => {
   usageRequests.push(url)
   const limits = [limit("session", 44, 53 * MINUTE), limit("weekly", 51, 112 * HOUR), limit("weekly", 4, 112 * HOUR, "Opus")]
-  return new Response(JSON.stringify({ limits }), { status: usageStatus })
+  return new Response(JSON.stringify({ limits }), { status: usageStatus, headers: usageHeaders })
 }) as typeof fetch
 
 function fakeContext(
@@ -55,6 +96,7 @@ function fakeContext(
   const rpc: Record<string, (input: any) => Promise<any>> = {}
   const synthetic: string[] = []
   const forms: any[] = []
+  const modelReloads = { count: 0 }
   let formAnswer: string | undefined
   let modelTransform: ((editor: any) => void) | undefined
   let providerTransform: ((editor: any) => void) | undefined
@@ -72,9 +114,14 @@ function fakeContext(
     },
     model: {
       transform: async (cb: (editor: any) => void) => void (modelTransform = cb),
-      reload: async () => {},
+      reload: async () => void modelReloads.count++,
     },
     session: {
+      // A session named "fork:<id>" is a fork of session <id>.
+      get: async ({ sessionID }: { sessionID: string }) => ({
+        id: sessionID,
+        ...(sessionID.startsWith("fork:") ? { fork: { sessionID: sessionID.slice(5), boundary: "end" } } : {}),
+      }),
       hook: async (name: string, handler: Handler) => void hooks.set(name, handler),
       synthetic: async ({ text }: { text: string }) => void synthetic.push(text),
       form: {
@@ -101,8 +148,9 @@ function fakeContext(
       },
     },
     tool: {
+      // Tools are called from chat "s1".
       transform: async (cb: (editor: any) => void) =>
-        cb({ add: (tool: any) => void tools.set(tool.name, tool.execute) }),
+        cb({ add: (tool: any) => void tools.set(tool.name, (input) => tool.execute(input, { sessionID: "s1" })) }),
     },
     rpc: { register: async (_definition: unknown, handlers: typeof rpc) => void Object.assign(rpc, handlers) },
   }
@@ -143,6 +191,7 @@ function fakeContext(
     synthetic,
     forms,
     store,
+    modelReloads,
     configDirAfterTransform,
     answerWith: (index?: string) => void (formAnswer = index),
   }
@@ -336,7 +385,7 @@ test("the last claude-agent model list is replayed once the connection is gone",
   assert.deepEqual(disconnected.providerAfterTransform().models, [{ id: "sonnet" }, { id: "haiku" }])
 })
 
-test("account_status shows each claude-agent account's usage and asks for it at most once a minute", async () => {
+test("account_status shows each claude-agent account's usage and does not ask for it again right away", async () => {
   const { ctx, tools } = fakeContext([], "", [login("max"), login("team")])
   await plugin.setup(ctx)
   usageRequests.length = 0
@@ -350,7 +399,7 @@ test("account_status shows each claude-agent account's usage and asks for it at 
   assert.equal(usageRequests.length, 2)
 })
 
-test("an account whose usage cannot be read says why, and is not asked again within the minute", async () => {
+test("an account whose usage cannot be read says why, and is not asked again right away", async () => {
   const { ctx, tools, rpc } = fakeContext([], "", [login("denied"), "~/.claude-nobody"])
   await plugin.setup(ctx)
   usageRequests.length = 0
@@ -410,4 +459,208 @@ test("the usage RPC lists the accounts with their limits, and its switch pins on
       ["two", true, ["5h 44", "7d 51", "7d Opus 4"]],
     ],
   )
+})
+
+test("chats asking at the same moment share one usage request per account", async () => {
+  const { ctx, rpc } = fakeContext([], "", [login("alpha"), login("beta")])
+  await plugin.setup(ctx)
+  usageRequests.length = 0
+
+  await Promise.all([rpc.usage({}), rpc.usage({}), rpc.usage({})])
+  assert.equal(usageRequests.length, 2)
+})
+
+// The names of the accounts the plugin says a chat uses.
+const chatAccounts = async (rpc: Record<string, (input: any) => Promise<any>>, sessionID?: string) =>
+  (await rpc.usage({ sessionID })).accounts.filter((account: any) => account.chat).map((account: any) => account.name)
+
+test("without OpenCode's record no account is claimed for a chat", async () => {
+  const { ctx, rpc } = fakeContext([], "", [PRIVATE, WORK])
+  await plugin.setup(ctx)
+  assert.deepEqual(await chatAccounts(rpc, "s1"), [])
+})
+
+test("a chat uses the account OpenCode recorded for it, else its fork source's, else the one that worked last", async (t) => {
+  record({ "accounts/s1": ".claude-opencode-work", "last-account": ".claude-opencode-private" })
+  t.after(() => rmSync(DATABASE))
+  const { ctx, rpc } = fakeContext([], "", [PRIVATE, WORK])
+  await plugin.setup(ctx)
+
+  assert.deepEqual(await chatAccounts(rpc, "s1"), ["work"])
+  assert.deepEqual(await chatAccounts(rpc, "fork:s1"), ["work"])
+  assert.deepEqual(await chatAccounts(rpc, "s2"), ["private"])
+  assert.deepEqual(await chatAccounts(rpc), ["private"])
+})
+
+test("a recorded account that is no longer configured leaves the chat on the first one, as OpenCode does", async (t) => {
+  record({ "accounts/s1": ".claude-opencode-gone" })
+  t.after(() => rmSync(DATABASE))
+  const { ctx, rpc } = fakeContext([], "", [WORK, PRIVATE])
+  await plugin.setup(ctx)
+  assert.deepEqual(await chatAccounts(rpc, "s1"), ["work"])
+})
+
+test("account_status names the account the asking chat uses", async (t) => {
+  record({ "accounts/s1": ".claude-opencode-work", "last-account": ".claude-opencode-private" })
+  t.after(() => rmSync(DATABASE))
+  const { ctx, tools } = fakeContext([], "", [PRIVATE, WORK])
+  await plugin.setup(ctx)
+  const status = (await tools.get("account_status")!({})).content
+  assert.match(status, /^\*\*claude-agent\*\* · automatic, rotates on a usage limit · this chat uses \*\*work\*\*\n\n\| Account \|/)
+})
+
+test("a pinned account is the one every chat uses, whatever it used before", async (t) => {
+  record({ "accounts/s1": ".claude-opencode-work", "last-account": ".claude-opencode-work" })
+  t.after(() => rmSync(DATABASE))
+  const { ctx, tools, rpc } = fakeContext([], "", [PRIVATE, WORK])
+  await plugin.setup(ctx)
+  await tools.get("account_switch")!({ account: "private" })
+
+  assert.deepEqual(await chatAccounts(rpc, "s1"), ["private"])
+  assert.match((await tools.get("account_status")!({})).content, /^\*\*claude-agent\*\* · pinned to \*\*private\*\*\n\n/)
+})
+
+const addAccount = (commands: Map<string, (input: any) => Promise<void>>, name: string) =>
+  commands.get("account_add")!({ sessionID: "s1", prompt: { text: name } })
+
+test("/account_add signs a new folder in through Claude Code and puts it into the rotation", async () => {
+  const { ctx, commands, synthetic, tools, configDirAfterTransform } = fakeContext([], "", [PRIVATE, WORK])
+  await plugin.setup(ctx)
+  await addAccount(commands, " client ")
+
+  assert.match(synthetic[0], /Added claude-agent account client/)
+  assert.equal(existsSync(join(HOME, ".claude-opencode-client", ".credentials.json")), true)
+  assert.deepEqual(configDirAfterTransform(), [PRIVATE, WORK, "~/.claude-opencode-client"])
+  assert.match((await tools.get("account_status")!({})).content, /\n\| client \| 44% /)
+})
+
+test("an added account survives a restart, and is gone once its folder is deleted", async () => {
+  const store = new Map<string, unknown>()
+  const first = fakeContext([], "", [PRIVATE, WORK], store)
+  await plugin.setup(first.ctx)
+  await addAccount(first.commands, "kept")
+
+  const restarted = fakeContext([], "", [PRIVATE, WORK], store)
+  await plugin.setup(restarted.ctx)
+  assert.deepEqual(restarted.configDirAfterTransform(), [PRIVATE, WORK, "~/.claude-opencode-kept"])
+
+  rmSync(join(HOME, ".claude-opencode-kept"), { recursive: true })
+  assert.doesNotMatch((await restarted.tools.get("account_status")!({})).content, /kept/)
+  assert.deepEqual(restarted.configDirAfterTransform(), [PRIVATE, WORK])
+})
+
+test("the first added account joins Claude Code's own folder when no configDir is set", async () => {
+  const { ctx, commands, configDirAfterTransform } = fakeContext([], "", [])
+  await plugin.setup(ctx)
+  await addAccount(commands, "second")
+  assert.deepEqual(configDirAfterTransform(), ["~/.claude", "~/.claude-opencode-second"])
+})
+
+test("/account_add says why a sign-in failed and adds nothing", async () => {
+  const { ctx, commands, synthetic, store, configDirAfterTransform } = fakeContext([], "", [PRIVATE, WORK])
+  await plugin.setup(ctx)
+  await addAccount(commands, "refused")
+
+  assert.match(synthetic[0], /refused was not added: Login failed: access denied/)
+  assert.equal(store.has("folders"), false)
+  assert.deepEqual(configDirAfterTransform(), [PRIVATE, WORK])
+})
+
+test("/account_add takes no name that leaves the account folders, and none that is taken", async () => {
+  const { ctx, commands, synthetic, store } = fakeContext([], "", [PRIVATE, WORK])
+  await plugin.setup(ctx)
+
+  await addAccount(commands, "../escaped")
+  assert.equal(existsSync(join(HOME, "escaped")), false)
+  await addAccount(commands, "work")
+  assert.match(synthetic[1], /work already exists/)
+  await addAccount(commands, "")
+  assert.equal(synthetic.length, 3)
+  assert.equal(store.has("folders"), false)
+})
+
+test("an account added in one project folder joins the rotation of the others, and their additions add up", async () => {
+  // OpenCode runs one copy of the plugin per project folder, all on the same storage.
+  const store = new Map<string, unknown>()
+  const here = fakeContext([], "", [PRIVATE, WORK], store)
+  const there = fakeContext([], "", [PRIVATE, WORK], store)
+  await plugin.setup(here.ctx)
+  await plugin.setup(there.ctx)
+
+  await addAccount(here.commands, "one-more")
+  await there.rpc.usage({})
+  assert.deepEqual(there.configDirAfterTransform(), [PRIVATE, WORK, "~/.claude-opencode-one-more"])
+  assert.equal(there.modelReloads.count, 1)
+
+  await addAccount(there.commands, "and-another")
+  assert.deepEqual(store.get("folders"), ["~/.claude-opencode-one-more", "~/.claude-opencode-and-another"])
+})
+
+test("usage is asked for again only once the last answer is five minutes old", async () => {
+  const [recent, old] = [login("recent"), login("old")]
+  const known = (minutes: number) => ({ fetchedAt: Date.now() - minutes * MINUTE, limits: [{ label: "5h", percent: 80 }] })
+  const store = new Map<string, unknown>([
+    [`usage:${recent}`, known(4)],
+    [`usage:${old}`, known(6)],
+  ])
+  const { ctx, rpc } = fakeContext([], "", [recent, old], store)
+  await plugin.setup(ctx)
+  usageRequests.length = 0
+
+  const { accounts } = await rpc.usage({})
+  assert.equal(usageRequests.length, 1)
+  assert.deepEqual(accounts.map((account: any) => account.limits[0].percent), [80, 44])
+})
+
+test("a refusal holds back every project folder's copy of the plugin for as long as Anthropic asks", async (t) => {
+  const folder = login("limited")
+  const store = new Map<string, unknown>()
+  const here = fakeContext([], "", [folder], store)
+  const there = fakeContext([], "", [folder], store)
+  await plugin.setup(here.ctx)
+  await plugin.setup(there.ctx)
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+  refuse(t, "600")
+  usageRequests.length = 0
+
+  await here.rpc.usage({})
+  const { accounts } = await there.rpc.usage({})
+  assert.equal(usageRequests.length, 1)
+  assert.equal(accounts[0].error, "Anthropic answered with status 429")
+
+  t.mock.timers.tick(9 * MINUTE)
+  await here.rpc.usage({})
+  assert.equal(usageRequests.length, 1)
+
+  t.mock.timers.tick(2 * MINUTE)
+  await there.rpc.usage({})
+  assert.equal(usageRequests.length, 2)
+})
+
+test("a refusal that names no wait, as Anthropic's often do, is left alone for five minutes", async (t) => {
+  const { ctx, rpc } = fakeContext([], "", [login("throttled")])
+  await plugin.setup(ctx)
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+  refuse(t, "0")
+  usageRequests.length = 0
+
+  await rpc.usage({})
+  t.mock.timers.tick(4 * MINUTE)
+  await rpc.usage({})
+  assert.equal(usageRequests.length, 1)
+
+  t.mock.timers.tick(2 * MINUTE)
+  await rpc.usage({})
+  assert.equal(usageRequests.length, 2)
+})
+
+test("a folder that is signed in after the fact shows its usage a minute later", async (t) => {
+  const { ctx, rpc } = fakeContext([], "", ["~/.claude-latecomer"])
+  await plugin.setup(ctx)
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+  assert.equal((await rpc.usage({})).accounts[0].error, "no Claude subscription login found in the folder")
+
+  login("latecomer")
+  t.mock.timers.tick(MINUTE)
+  assert.deepEqual((await rpc.usage({})).accounts[0].limits.map((limit: any) => limit.percent), [44, 51, 4])
 })

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
-import { readFile } from "node:fs/promises"
+import { mkdir, readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { promisify } from "node:util"
@@ -12,7 +12,25 @@ export type Usage = { fetchedAt: number; limits: Limit[] }
 const run = promisify(execFile)
 
 // OpenCode hands Claude Code the folder with `~/` expanded and resolved, except the default folder, which it leaves unnamed.
-const absolute = (folder: string) => resolve(folder.startsWith("~/") ? join(homedir(), folder.slice(2)) : folder)
+export const absolute = (folder: string) => resolve(folder.startsWith("~/") ? join(homedir(), folder.slice(2)) : folder)
+
+// Runs Claude Code's own sign-in for the folder, which opens the browser. Rejects with a reason that is shown to the
+// user as it is.
+export const login = async (folder: string) => {
+  const dir = absolute(folder)
+  await mkdir(dir, { recursive: true })
+  const signIn = run(process.env.OPENCODE_CLAUDE_PATH ?? "claude", ["auth", "login"], {
+    env: { ...process.env, CLAUDE_CONFIG_DIR: dir },
+    timeout: 5 * 60_000,
+  })
+  // Claude Code also waits for a code pasted into its terminal, which nobody can reach here.
+  signIn.child.stdin?.end()
+  await signIn.catch((error: NodeJS.ErrnoException & { killed?: boolean; stderr?: string }) => {
+    if (error.code === "ENOENT") throw new Error("Claude Code (claude) was not found on the server")
+    if (error.killed) throw new Error("the sign-in was not finished within five minutes")
+    throw new Error(error.stderr?.trim() || error.message)
+  })
+}
 
 // Claude Code names a folder's Keychain entry after a hash of its path, and the unnamed default folder's without one.
 export const keychainService = (dir: string) => {
@@ -31,8 +49,28 @@ const credentials = async (dir: string) => {
 
 const WINDOWS: Record<string, string> = { session: "5h", weekly: "7d" }
 
-// Rejects with a reason that is shown to the user as it is.
-export const fetchUsage = async (folder: string): Promise<Usage> => {
+// An answer from Anthropic that carries no usage. `retryAfterMs` is how long it asks to be left alone; with a 429 that
+// is often 0, which says nothing.
+export class Refusal extends Error {
+  constructor(
+    message: string,
+    readonly retryAfterMs = 0,
+  ) {
+    super(message)
+  }
+}
+
+const asking = new Map<string, Promise<Usage>>()
+
+// Chats, windows and project folders ask at the same moment once the last answer is too old: they share one request
+// per account. Rejects with a reason that is shown to the user as it is.
+export const fetchUsage = (folder: string) => {
+  let answer = asking.get(folder)
+  if (!answer) asking.set(folder, (answer = ask(folder).finally(() => asking.delete(folder))))
+  return answer
+}
+
+const ask = async (folder: string): Promise<Usage> => {
   const oauth = await credentials(absolute(folder))
     .then((stored) => JSON.parse(stored).claudeAiOauth)
     .catch(() => undefined)
@@ -46,7 +84,9 @@ export const fetchUsage = async (folder: string): Promise<Usage> => {
   }).catch(() => {
     throw new Error("Anthropic could not be reached")
   })
-  if (!response.ok) throw new Error(`Anthropic answered with status ${response.status}`)
+  if (!response.ok) {
+    throw new Refusal(`Anthropic answered with status ${response.status}`, Number(response.headers.get("retry-after")) * 1000 || 0)
+  }
   const body = (await response.json()) as { limits?: unknown }
   const limits = (Array.isArray(body.limits) ? body.limits : []).flatMap((raw): Limit[] => {
     if (typeof raw?.percent !== "number") return []
@@ -55,7 +95,7 @@ export const fetchUsage = async (folder: string): Promise<Usage> => {
     const resetsAt = Date.parse(raw.resets_at)
     return [{ label: model ? `${window} ${model}` : window, percent: raw.percent, ...(resetsAt ? { resetsAt } : {}) }]
   })
-  if (limits.length === 0) throw new Error("Anthropic reported no limits")
+  if (limits.length === 0) throw new Refusal("Anthropic reported no limits")
   return { fetchedAt: Date.now(), limits }
 }
 

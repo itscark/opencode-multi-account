@@ -19,10 +19,12 @@ The cooldown is read from the plugin option `cooldownMs` (milliseconds). Passing
 
 ## Tools
 
-- `account_status`: claude-agent folders (pinned or automatic) with their [usage](#usage), plus saved credentials per provider with the active one and any cooling down
+- `account_status`: claude-agent folders (pinned or automatic) with their [usage](#usage) and the one the asking chat uses, plus saved credentials per provider with the active one and any cooling down
 - `account_switch`: `auto`, a claude-agent folder name, or a saved credential by id, label or unique part of a label
 
 Both exist as tools for the model and as slash commands (`/account_status`, `/account_switch <name>`). `/account_switch` without a name, or with one that matches nothing, shows a selection form. The commands reply through a short model turn that repeats the result.
+
+`/account_add <name>` is a slash command only. It signs a further Claude account in, see [claude-agent](#claude-agent). Accounts of other providers are added with OpenCode's own `/connect`, which keeps several per provider.
 
 ## claude-agent
 
@@ -31,6 +33,10 @@ claude-agent accounts are the Claude Code login folders listed in the provider's
 claude-agent needs no saved connection. OpenCode only lists its models while one exists, so the plugin keeps the last model list it saw and shows it without one. Removing the official connection keeps the models and their enable/disable toggles. After a fresh install, connect once so the plugin can learn the list; it refreshes whenever a connection is present.
 
 `/account_switch work` pins the provider to that folder by narrowing `configDir` for its models; `/account_switch auto` restores rotation. The pin is stored by the plugin and survives restarts.
+
+Unpinned, OpenCode keeps each chat on the account that last answered it and starts a new chat on the one that worked last, so two chats can run on different accounts. `/account_status` names the account of the chat it is asked in, and the desktop pill shows that account first with its name highlighted. A pin applies to every chat.
+
+`/account_add work` adds an account without a terminal or a config edit: it creates `~/.claude-opencode-work`, runs Claude Code's sign-in for it, which opens the browser, and puts the folder into the rotation. Accounts added this way are stored by the plugin and join those in `configDir`. To remove one, delete its folder.
 
 ### Usage
 
@@ -45,11 +51,11 @@ Each claude-agent account is listed with how much of its plan limits is used, th
 
 `5h` and `7d` are the session and weekly windows, and a model name marks that model's own weekly limit.
 
-In OpenCode Desktop the same numbers sit in a pill above the composer: per account a ring and a figure for the limit closest to running out, the pinned account first. They are green while there is room, amber from 75% and red from 90%. Clicking the pill lists every limit with its reset time, and clicking an account there switches to it. The app asks once to enable the plugin's desktop part.
+In OpenCode Desktop the same numbers sit in a pill above the composer: per account a ring and a figure for the limit closest to running out, the chat's account first. They are green while there is room, amber from 75% and red from 90%. Clicking the pill lists every limit with its reset time, and clicking an account there switches to it. The app asks once to enable the plugin's desktop part.
 
-To get the numbers the plugin reads each folder's Claude Code login (the macOS Keychain, elsewhere `.credentials.json` in the folder) and asks `api.anthropic.com/api/oauth/usage` with it, at most once a minute per account. The token goes nowhere else and is never stored or refreshed.
+To get the numbers the plugin reads each folder's Claude Code login (the macOS Keychain, elsewhere `.credentials.json` in the folder) and asks `api.anthropic.com/api/oauth/usage` with it, at most once in five minutes per account, however many chats, windows and project folders show the numbers: the answer is kept on the server and they all read it from there. Anthropic refuses this endpoint with status 429 when an account is asked more often than about every two minutes, and Claude Code asks it for the same account too. After such a refusal the account is left alone for five minutes, or longer when Anthropic asks for more. The token goes nowhere else and is never stored or refreshed.
 
-Usage that cannot be loaded is said so, with the reason: a warning sign in the pill, a note in its menu and a line under the table. The usual reason is an idle account whose login token has expired, which Claude Code renews when the account is next used. Until then the last known numbers stay, marked with their age.
+Usage that cannot be loaded is said so, with the reason: a warning sign in the pill, a note in its menu and a line under the table. The usual reason is an idle account whose login token has expired, which Claude Code renews when the account is next used. Until then the last known numbers stay, marked with their age once they are over ten minutes old.
 
 ## Limits
 
@@ -57,6 +63,7 @@ Usage that cannot be loaded is said so, with the reason: a warning sign in the p
 - The 429 rotation does not apply to claude-agent: Claude Code makes those calls, so the plugin's HTTP hooks do not run.
 - With one credential per provider the plugin does nothing.
 - Usage is shown for Claude subscription logins only, and the endpoint behind it is not a documented API.
+- Which account a chat uses is read from OpenCode's own database, because no plugin API exposes it. If OpenCode changes how it records that, the chat's account is no longer marked and everything else keeps working.
 - Cooldowns live in memory and reset when the server restarts.
 
 ## Develop

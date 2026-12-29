@@ -1,10 +1,15 @@
 import { Plugin } from "@opencode/plugin"
 import { Rpc } from "@opencode/plugin/rpc"
 import type { Model } from "@opencode/schema/model"
-import { fetchUsage, settle, span, type Usage } from "./usage.js"
+import { existsSync } from "node:fs"
+import { chatAccount } from "./chat.js"
+import { absolute, fetchUsage, login, Refusal, settle, span, type Usage } from "./usage.js"
 
 const DEFAULT_COOLDOWN_MS = 5 * 60_000
-const USAGE_TTL_MS = 60_000
+// Anthropic refuses the usage endpoint (429) when an account is asked more often than about every two minutes, and
+// Claude Code asks it for the same account too.
+const USAGE_TTL_MS = 5 * 60_000
+const RECHECK_MS = 60_000
 const CLAUDE_AGENT = "claude-agent"
 
 // Called by the desktop pill in `gui/`, which names the RPC and its methods as plain strings.
@@ -12,7 +17,7 @@ const AccountRpc = Rpc.define({
   id: "multi-account",
   methods: {
     usage: {
-      input: { type: "object", additionalProperties: false },
+      input: { type: "object", properties: { sessionID: { type: "string" } }, additionalProperties: false },
       output: {
         type: "object",
         properties: {
@@ -24,6 +29,7 @@ const AccountRpc = Rpc.define({
                 folder: { type: "string" },
                 name: { type: "string" },
                 pinned: { type: "boolean" },
+                chat: { type: "boolean" },
                 fetchedAt: { type: "number" },
                 error: { type: "string" },
                 limits: {
@@ -35,7 +41,7 @@ const AccountRpc = Rpc.define({
                   },
                 },
               },
-              required: ["folder", "name", "pinned", "limits"],
+              required: ["folder", "name", "pinned", "chat", "limits"],
             },
           },
         },
@@ -68,17 +74,35 @@ export default Plugin.define({
     const coolingUntil = new Map<string, number>()
     const usedBySession = new Map<string, string>()
 
-    // claude-agent accounts are Claude Code login folders from the provider's `configDir`, not saved credentials.
-    // Pinning narrows `configDir` to one folder; unpinned, OpenCode rotates between all of them itself.
+    // claude-agent accounts are Claude Code login folders, not saved credentials: those in the provider's `configDir`
+    // and those added with /account_add. Pinning narrows `configDir` to one folder; unpinned, OpenCode rotates between
+    // all of them itself.
     const saved = await ctx.storage.get("pin")
     let pinned = typeof saved === "string" ? saved : undefined
+    let configured = 0
     let folders: string[] = []
+    let loaded = false
+
+    const addedFolders = async () => {
+      const stored = await ctx.storage.get("folders")
+      return Array.isArray(stored) ? stored.map(String) : []
+    }
 
     // Transforms only see raw overrides, not the merged provider settings, so the configured list comes from the API.
     const loadFolders = async () => {
-      const configured: unknown = (await ctx.provider.get({ providerID: CLAUDE_AGENT }).catch(() => undefined))?.data?.settings
-        ?.configDir
-      folders = typeof configured === "string" ? [configured] : Array.isArray(configured) ? configured.map(String) : []
+      const value: unknown = (await ctx.provider.get({ providerID: CLAUDE_AGENT }).catch(() => undefined))?.data?.settings?.configDir
+      const list = typeof value === "string" ? [value] : Array.isArray(value) ? value.map(String) : []
+      // An added account is gone once its folder is deleted.
+      const added = (await addedFolders()).filter((folder) => existsSync(absolute(folder)))
+      // Without a `configDir` OpenCode uses Claude Code's own folder, which stays an account when others join it.
+      const next = [...new Set([...(list.length === 0 && added.length > 0 ? ["~/.claude"] : list), ...added])]
+      // Each project folder runs its own copy of the plugin on the same storage: an account added in another one
+      // shows up here, and the models then need the new list.
+      const changed = loaded && folders.join("\n") !== next.join("\n")
+      configured = list.length
+      folders = next
+      loaded = true
+      if (changed) await ctx.model.reload()
     }
     await loadFolders()
 
@@ -101,11 +125,11 @@ export default Plugin.define({
     })
 
     await ctx.model.transform((editor) => {
-      const folder = pinned
-      if (!folder || !folders.includes(folder)) return
+      const configDir = pinned && folders.includes(pinned) ? [pinned] : folders.length > configured ? folders : undefined
+      if (!configDir) return
       for (const model of editor.list(CLAUDE_AGENT)) {
         editor.update(CLAUDE_AGENT, model.id, (draft) => {
-          draft.settings = { ...draft.settings, configDir: [folder] }
+          draft.settings = { ...draft.settings, configDir }
         })
       }
     })
@@ -171,51 +195,70 @@ export default Plugin.define({
       return pinned && folders.includes(pinned) ? pinned : undefined
     }
 
-    const failed = new Map<string, { at: number; reason: string }>()
+    type Failure = { at: number; until: number; reason: string }
 
-    // The last answer is kept in storage, so an account whose usage cannot be read still shows what is known of it,
-    // next to the reason why it is not current.
+    // The last answer and the last failure are kept in storage, which every project folder's copy of the plugin
+    // shares: an account whose usage cannot be read still shows what is known of it, next to the reason why it is
+    // not current, and a refusal holds all of them back.
     const usageOf = async (folder: string) => {
       const key = `usage:${folder}`
       let usage = (await ctx.storage.get(key)) as unknown as Usage | undefined
-      if (Date.now() - Math.max(usage?.fetchedAt ?? 0, failed.get(folder)?.at ?? 0) >= USAGE_TTL_MS) {
-        const fresh = await fetchUsage(folder).catch((error: unknown) => {
-          failed.set(folder, { at: Date.now(), reason: error instanceof Error ? error.message : String(error) })
-        })
-        if (fresh) await ctx.storage.set(key, (usage = fresh))
+      let failure = (await ctx.storage.get(`failed:${folder}`)) as unknown as Failure | undefined
+      if (Date.now() >= Math.max((usage?.fetchedAt ?? 0) + USAGE_TTL_MS, failure?.until ?? 0)) {
+        await fetchUsage(folder).then(
+          (fresh) => ctx.storage.set(key, (usage = fresh)),
+          (error: unknown) => {
+            // Only an answer from Anthropic counts against its limit: a missing login or network is soon looked at again.
+            const wait = error instanceof Refusal ? Math.max(USAGE_TTL_MS, error.retryAfterMs) : RECHECK_MS
+            failure = { at: Date.now(), until: Date.now() + wait, reason: error instanceof Error ? error.message : String(error) }
+            return ctx.storage.set(`failed:${folder}`, failure)
+          },
+        )
       }
-      const failure = failed.get(folder)
       return {
         usage: usage && settle(usage),
         error: failure && failure.at > (usage?.fetchedAt ?? 0) ? failure.reason : undefined,
       }
     }
 
-    const accounts = async () => {
+    // The folder an unpinned chat's next request starts on, which OpenCode decides per chat. Undefined when unknown.
+    const chatFolder = async (sessionID?: string) => {
+      if (folders.length < 2) return folders[0]
+      const fork = sessionID ? (await ctx.session.get({ sessionID }).catch(() => undefined))?.fork?.sessionID : undefined
+      const used = chatAccount(sessionID, fork)
+      // A folder OpenCode does not find in the list makes it start on the first one.
+      return used === undefined ? undefined : (folders.find((folder) => absolute(folder) === used) ?? folders[0])
+    }
+
+    // `chat` marks the account the given chat uses, or a new chat when none is given.
+    const accounts = async (sessionID?: string) => {
       const current = await currentPin()
+      const chat = current ?? (await chatFolder(sessionID))
       return Promise.all(
         folders.map(async (folder) => ({
           folder,
           name: folderName(folder),
           pinned: folder === current,
+          chat: folder === chat,
           ...(await usageOf(folder)),
         })),
       )
     }
 
     // Markdown, because the chat renders the answer as such: plain line breaks would run together.
-    const status = async () => {
+    const status = async (sessionID?: string) => {
       const blocks: string[] = []
-      const list = await accounts()
+      const list = await accounts(sessionID)
       if (list.length > 0) {
         const now = Date.now()
         const current = list.find((account) => account.pinned)
+        const chat = !current && list.length > 1 ? list.find((account) => account.chat) : undefined
         // Accounts need not share their limits: a model's own window only exists on some plans.
         const labels = [...new Set(list.flatMap((account) => account.usage?.limits.map((limit) => limit.label) ?? []))]
         const rows = list.map((account) => {
           const age = account.usage ? now - account.usage.fetchedAt : 0
           return [
-            (account.pinned ? `**${account.name}** (pinned)` : account.name) + (age > 5 * 60_000 ? ` · ${span(age)} ago` : ""),
+            (account.pinned ? `**${account.name}** (pinned)` : account.name) + (age > 2 * USAGE_TTL_MS ? ` · ${span(age)} ago` : ""),
             ...labels.map((label) => {
               const limit = account.usage?.limits.find((candidate) => candidate.label === label)
               if (!limit) return "–"
@@ -225,7 +268,7 @@ export default Plugin.define({
         })
         const head = ["Account", ...labels]
         blocks.push(
-          `**${CLAUDE_AGENT}** · ${current ? `pinned to **${current.name}**` : "automatic, rotates on a usage limit"}`,
+          `**${CLAUDE_AGENT}** · ${current ? `pinned to **${current.name}**` : "automatic, rotates on a usage limit"}${chat ? ` · this chat uses **${chat.name}**` : ""}`,
           [head, head.map(() => "---"), ...rows].map((cells) => `| ${cells.join(" | ")} |`).join("\n"),
         )
         const problems = list.flatMap((account) => (account.error ? [`- ⚠️ **${account.name}**: usage not updated – ${account.error}`] : []))
@@ -297,6 +340,23 @@ export default Plugin.define({
       return match ? match.apply() : `No account "${wanted}". Available: ${list.map((c) => c.label).join(", ") || "none"}.`
     }
 
+    const add = async (name: string) => {
+      if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) {
+        return "Give the account a name of lowercase letters, digits and hyphens: /account_add work. It signs a Claude account in; other providers' accounts are added with /connect."
+      }
+      const folder = `~/.claude-opencode-${name}`
+      await loadFolders()
+      if (folders.some((known) => absolute(known) === absolute(folder))) return `Account ${name} already exists.`
+      const problem = await login(folder).then(
+        () => undefined,
+        (error: Error) => error.message,
+      )
+      if (problem) return `${name} was not added: ${problem}`
+      await ctx.storage.set("folders", [...new Set([...(await addedFolders()), folder])])
+      await loadFolders()
+      return `Added claude-agent account ${name}. It takes part in the rotation, and /account_switch ${name} pins it.`
+    }
+
     // Shows a selection form in the session and waits up to two minutes for the answer.
     const ask = async (sessionID: string, title: string, list: Choice[]) => {
       const form = await ctx.session.form.create({
@@ -327,7 +387,7 @@ export default Plugin.define({
         name: "account_status",
         description: "Show the claude-agent accounts (pinned or automatic) and the saved credentials of other providers.",
         input: { type: "object", properties: {}, additionalProperties: false },
-        execute: async () => ({ content: await status() }),
+        execute: async (_input, context) => ({ content: await status(context.sessionID) }),
       })
 
       editor.add({
@@ -345,8 +405,8 @@ export default Plugin.define({
     })
 
     await ctx.rpc.register(AccountRpc, {
-      usage: async () => ({
-        accounts: (await accounts()).map(({ usage, error, ...account }) => ({
+      usage: async (input) => ({
+        accounts: (await accounts((input as { sessionID?: string }).sessionID)).map(({ usage, error, ...account }) => ({
           ...account,
           limits: usage?.limits ?? [],
           ...(usage ? { fetchedAt: usage.fetchedAt } : {}),
@@ -369,7 +429,14 @@ export default Plugin.define({
         name: "account_status",
         description: "Show which account is in use",
         execute: async ({ sessionID }) => {
-          await say(sessionID, "/account_status", await status())
+          await say(sessionID, "/account_status", await status(sessionID))
+        },
+      })
+      editor.add({
+        name: "account_add",
+        description: "Add a Claude account: /account_add <name> opens the browser to sign it in",
+        execute: async ({ sessionID, prompt }) => {
+          await say(sessionID, "/account_add", await add(prompt.text.trim()))
         },
       })
       editor.add({
