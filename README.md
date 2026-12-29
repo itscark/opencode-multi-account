@@ -28,6 +28,8 @@ Both exist as tools for the model and as slash commands (`/account_status`, `/ac
 
 claude-agent accounts are the Claude Code login folders listed in the provider's `configDir`, for example `["~/.claude-opencode-private", "~/.claude-opencode-work"]`. OpenCode rotates between them itself when one hits its usage limit.
 
+claude-agent needs no saved connection. OpenCode only lists its models while one exists, so the plugin keeps the last model list it saw and shows it without one. Removing the official connection keeps the models and their enable/disable toggles. After a fresh install, connect once so the plugin can learn the list; it refreshes whenever a connection is present.
+
 `/account_switch work` pins the provider to that folder by narrowing `configDir` for its models; `/account_switch auto` restores rotation. The pin is stored by the plugin and survives restarts.
 
 ## Limits

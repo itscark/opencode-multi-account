@@ -7,7 +7,12 @@ type Handler = (event: any) => Promise<void> | void
 const PRIVATE = "~/.claude-opencode-private"
 const WORK = "~/.claude-opencode-work"
 
-function fakeContext(credentialIDs: string[], activeID: string, folders: string[] = []) {
+function fakeContext(
+  credentialIDs: string[],
+  activeID: string,
+  folders: string[] = [],
+  store = new Map<string, unknown>(),
+) {
   let active = activeID
   const hooks = new Map<string, Handler>()
   const tools = new Map<string, (input: unknown) => Promise<{ content: string }>>()
@@ -15,7 +20,6 @@ function fakeContext(credentialIDs: string[], activeID: string, folders: string[
   const commands = new Map<string, (input: any) => Promise<void>>()
   const synthetic: string[] = []
   const forms: any[] = []
-  const store = new Map<string, unknown>()
   let formAnswer: string | undefined
   let modelTransform: ((editor: any) => void) | undefined
   let providerTransform: ((editor: any) => void) | undefined
@@ -79,15 +83,23 @@ function fakeContext(credentialIDs: string[], activeID: string, folders: string[
     })
     return result
   }
-  const activationAfterTransform = () => {
-    const provider: any = { activation: "auto" }
-    providerTransform?.({ get: () => ({}), update: (_id: string, fn: (draft: any) => void) => fn(provider) })
-    return provider.activation
+  // Replays the plugin's provider transform on a claude-agent record that holds the given built-in models.
+  const providerAfterTransform = (builtIn: { id: string }[] = []) => {
+    let added: any
+    providerTransform?.({
+      get: () => ({
+        provider: { id: "claude-agent", activation: "auto" },
+        models: new Map(builtIn.map((model) => [model.id, model])),
+        sourceConnection: { type: "credential", id: "gone" },
+      }),
+      add: (input: any) => void (added = input),
+    })
+    return added
   }
   return {
     ctx,
     hooks,
-    activationAfterTransform,
+    providerAfterTransform,
     tools,
     activated,
     commands,
@@ -269,8 +281,22 @@ test("the selection form marks the current claude-agent choice", async () => {
   ])
 })
 
-test("claude-agent is activated by the plugin so it works without a saved connection", async () => {
-  const { ctx, activationAfterTransform } = fakeContext([], "", [PRIVATE, WORK])
+test("claude-agent is re-added enabled and unbound so it works without a saved connection", async () => {
+  const { ctx, providerAfterTransform } = fakeContext([], "", [PRIVATE, WORK])
   await plugin.setup(ctx)
-  assert.equal(activationAfterTransform(), "enabled")
+  const added = providerAfterTransform([{ id: "sonnet" }])
+  assert.equal(added.info.activation, "enabled")
+  assert.equal(added.sourceConnection, undefined)
+  assert.deepEqual(added.models, [{ id: "sonnet" }])
+})
+
+test("the last claude-agent model list is replayed once the connection is gone", async () => {
+  const store = new Map<string, unknown>()
+  const connected = fakeContext([], "", [PRIVATE, WORK], store)
+  await plugin.setup(connected.ctx)
+  connected.providerAfterTransform([{ id: "sonnet" }, { id: "haiku" }])
+
+  const disconnected = fakeContext([], "", [PRIVATE, WORK], store)
+  await plugin.setup(disconnected.ctx)
+  assert.deepEqual(disconnected.providerAfterTransform().models, [{ id: "sonnet" }, { id: "haiku" }])
 })

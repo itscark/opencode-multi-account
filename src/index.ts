@@ -1,4 +1,5 @@
 import { Plugin } from "@opencode/plugin"
+import type { Model } from "@opencode/schema/model"
 
 const DEFAULT_COOLDOWN_MS = 5 * 60_000
 const CLAUDE_AGENT = "claude-agent"
@@ -30,12 +31,22 @@ export default Plugin.define({
     }
     await loadFolders()
 
-    // Without a saved connection OpenCode hides the provider; `configDir` is all claude-agent needs.
+    // OpenCode lists claude-agent models only while a connection exists and ties them to it, but `configDir` is all
+    // claude-agent needs. Re-add the provider unbound and keep the last model list seen for when the connection is gone.
+    const savedModels = await ctx.storage.get("models")
+    let models: Model.Info[] = Array.isArray(savedModels) ? (savedModels as unknown as Model.Info[]) : []
+
     await ctx.provider.transform((editor) => {
-      if (!editor.get(CLAUDE_AGENT)) return
-      editor.update(CLAUDE_AGENT, (provider) => {
-        provider.activation = "enabled"
-      })
+      const record = editor.get(CLAUDE_AGENT)
+      if (!record) return
+      if (record.models.size > 0) {
+        const text = JSON.stringify([...record.models.values()])
+        if (text !== JSON.stringify(models)) {
+          models = JSON.parse(text)
+          ctx.storage.set("models", models as never).catch((error) => console.error("multi-account: saving models failed", error))
+        }
+      }
+      editor.add({ info: { ...record.provider, activation: "enabled" }, models })
     })
 
     await ctx.model.transform((editor) => {
