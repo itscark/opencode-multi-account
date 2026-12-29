@@ -19,14 +19,21 @@ The cooldown is read from the plugin option `cooldownMs` (milliseconds). Passing
 
 ## Tools
 
-- `account_status`: credentials per provider, which one is active, which are cooling down
-- `account_switch`: activate a credential by id, label or unique part of a label
+- `account_status`: claude-agent folders (pinned or automatic), plus saved credentials per provider with the active one and any cooling down
+- `account_switch`: `auto`, a claude-agent folder name, or a saved credential by id, label or unique part of a label
 
-Both exist as tools for the model and as slash commands (`/account_status`, `/account_switch <id or label>`). `/account_switch` without a name, or with one that matches nothing, shows a selection form. The commands reply through a short model turn that repeats the result.
+Both exist as tools for the model and as slash commands (`/account_status`, `/account_switch <name>`). `/account_switch` without a name, or with one that matches nothing, shows a selection form. The commands reply through a short model turn that repeats the result.
+
+## claude-agent
+
+claude-agent accounts are the Claude Code login folders listed in the provider's `configDir`, for example `["~/.claude-opencode-private", "~/.claude-opencode-work"]`. OpenCode rotates between them itself when one hits its usage limit.
+
+`/account_switch work` pins the provider to that folder by narrowing `configDir` for its models; `/account_switch auto` restores rotation. The pin is stored by the plugin and survives restarts.
 
 ## Limits
 
-- Only HTTP 429 triggers a switch. A provider that signals its limit differently is not covered.
+- For saved credentials only HTTP 429 triggers a switch. A provider that signals its limit differently is not covered.
+- The 429 rotation does not apply to claude-agent: Claude Code makes those calls, so the plugin's HTTP hooks do not run.
 - With one credential per provider the plugin does nothing.
 - Cooldowns live in memory and reset when the server restarts.
 

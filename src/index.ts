@@ -1,6 +1,13 @@
 import { Plugin } from "@opencode/plugin"
 
 const DEFAULT_COOLDOWN_MS = 5 * 60_000
+const CLAUDE_AGENT = "claude-agent"
+
+// "~/.claude-opencode-work" -> "work"
+const folderName = (folder: string) => {
+  const base = folder.split("/").pop() ?? folder
+  return base.replace(/^\.claude-(opencode-)?/, "") || base
+}
 
 export default Plugin.define({
   id: "multi-account",
@@ -8,6 +15,30 @@ export default Plugin.define({
     const cooldownMs = typeof ctx.options.cooldownMs === "number" ? ctx.options.cooldownMs : DEFAULT_COOLDOWN_MS
     const coolingUntil = new Map<string, number>()
     const usedBySession = new Map<string, string>()
+
+    // claude-agent accounts are Claude Code login folders from the provider's `configDir`, not saved credentials.
+    // Pinning narrows `configDir` to one folder; unpinned, OpenCode rotates between all of them itself.
+    const saved = await ctx.storage.get("pin")
+    let pinned = typeof saved === "string" ? saved : undefined
+    let folders: string[] = []
+
+    // Transforms only see raw overrides, not the merged provider settings, so the configured list comes from the API.
+    const loadFolders = async () => {
+      const configured: unknown = (await ctx.provider.get({ providerID: CLAUDE_AGENT }).catch(() => undefined))?.data?.settings
+        ?.configDir
+      folders = typeof configured === "string" ? [configured] : Array.isArray(configured) ? configured.map(String) : []
+    }
+    await loadFolders()
+
+    await ctx.model.transform((editor) => {
+      const folder = pinned
+      if (!folder || !folders.includes(folder)) return
+      for (const model of editor.list(CLAUDE_AGENT)) {
+        editor.update(CLAUDE_AGENT, model.id, (draft) => {
+          draft.settings = { ...draft.settings, configDir: [folder] }
+        })
+      }
+    })
 
     const isCooling = (credentialID: string) => (coolingUntil.get(credentialID) ?? 0) > Date.now()
 
@@ -44,10 +75,44 @@ export default Plugin.define({
       }
     })
 
-    const status = async () => {
+    type Saved = { integrationID: string; id: string; label: string }
+
+    const listCredentials = async (): Promise<Saved[]> => {
       const { data: integrations } = await ctx.integration.list()
+      return integrations.flatMap((integration) =>
+        integration.id === CLAUDE_AGENT
+          ? []
+          : integration.connections.flatMap((c) =>
+              c.type === "credential" ? [{ integrationID: integration.id, id: c.id, label: c.label }] : [],
+            ),
+      )
+    }
+
+    const pin = async (folder?: string) => {
+      pinned = folder
+      if (folder) await ctx.storage.set("pin", folder)
+      else await ctx.storage.remove("pin")
+      await ctx.model.reload()
+      return folder ? `claude-agent pinned to ${folderName(folder)}.` : "claude-agent set to automatic rotation."
+    }
+
+    const currentPin = async () => {
+      await loadFolders()
+      return pinned && folders.includes(pinned) ? pinned : undefined
+    }
+
+    const status = async () => {
       const lines: string[] = []
+      const current = await currentPin()
+      if (folders.length > 0) {
+        lines.push(
+          `${CLAUDE_AGENT}: ${current ? `pinned to ${folderName(current)}` : "automatic, rotates on a usage limit"}`,
+          ...folders.map((folder) => `  ${folderName(folder)}${folder === current ? "  [pinned]" : ""}`),
+        )
+      }
+      const { data: integrations } = await ctx.integration.list()
       for (const integration of integrations) {
+        if (integration.id === CLAUDE_AGENT) continue
         const credentials = integration.connections.flatMap((c) => (c.type === "credential" ? [c] : []))
         if (credentials.length === 0) continue
         const active = await ctx.integration.connection.active(integration.id)
@@ -62,55 +127,66 @@ export default Plugin.define({
           lines.push(`  ${credential.id}  ${credential.label}${marks.length ? `  [${marks.join(", ")}]` : ""}`)
         }
       }
-      return lines.length ? lines.join("\n") : "No saved credentials."
+      return lines.length ? lines.join("\n") : "No accounts found."
     }
 
-    type Saved = { integrationID: string; id: string; label: string }
+    type Choice = { label: string; names: string[]; apply: () => Promise<string> }
 
-    const listCredentials = async (): Promise<Saved[]> => {
-      const { data: integrations } = await ctx.integration.list()
-      return integrations.flatMap((integration) =>
-        integration.connections.flatMap((c) =>
-          c.type === "credential" ? [{ integrationID: integration.id, id: c.id, label: c.label }] : [],
-        ),
-      )
+    const choices = async (): Promise<Choice[]> => {
+      await currentPin()
+      const list: Choice[] = []
+      if (folders.length > 0) {
+        list.push({ label: `${CLAUDE_AGENT}: automatic (rotate on limit)`, names: ["auto", "automatic"], apply: () => pin() })
+        for (const folder of folders) {
+          list.push({
+            label: `${CLAUDE_AGENT}: ${folderName(folder)}`,
+            names: [folderName(folder), folder],
+            apply: () => pin(folder),
+          })
+        }
+      }
+      for (const credential of await listCredentials()) {
+        list.push({
+          label: `${credential.integrationID}: ${credential.label}`,
+          names: [credential.id, credential.label],
+          apply: async () => {
+            await ctx.credential.activate({ credentialID: credential.id })
+            coolingUntil.delete(credential.id)
+            return `Switched ${credential.integrationID} to ${credential.label}.`
+          },
+        })
+      }
+      return list
     }
 
-    // Exact id or label first, then a unique case-insensitive substring ("private" -> "Claude Private").
-    const find = (credentials: Saved[], wanted: string) => {
-      const exact = credentials.find((c) => c.id === wanted || c.label === wanted)
-      if (exact) return exact
-      const part = credentials.filter((c) => c.label.toLowerCase().includes(wanted.toLowerCase()))
+    // Exact name first, then a unique case-insensitive substring ("work" -> "claude-agent: work").
+    const find = (list: Choice[], wanted: string) => {
+      const w = wanted.toLowerCase()
+      const exact = list.filter((c) => c.names.some((n) => n.toLowerCase() === w))
+      if (exact.length === 1) return exact[0]
+      const part = list.filter((c) => c.names.some((n) => n.toLowerCase().includes(w)))
       return part.length === 1 ? part[0] : undefined
     }
 
-    const describe = (credentials: Saved[]) => credentials.map((c) => `${c.integrationID}: ${c.label}`).join(", ")
-
-    const activate = async (credential: Saved) => {
-      await ctx.credential.activate({ credentialID: credential.id })
-      coolingUntil.delete(credential.id)
-      return `Switched ${credential.integrationID} to ${credential.label}.`
-    }
-
     // Shows a selection form in the session and waits up to two minutes for the answer.
-    const ask = async (sessionID: string, title: string, credentials: Saved[]) => {
+    const ask = async (sessionID: string, title: string, list: Choice[]) => {
       const form = await ctx.session.form.create({
         sessionID,
         title,
         fields: [
           {
-            key: "credential",
+            key: "account",
             type: "string",
             title: "Account",
             required: true,
             custom: false,
-            options: credentials.map((c) => ({ value: c.id, label: `${c.integrationID}: ${c.label}` })),
+            options: list.map((c, i) => ({ value: String(i), label: c.label })),
           },
         ],
       })
       for (let i = 0; i < 240; i++) {
         const { state } = await ctx.session.form.get({ sessionID, formID: form.id })
-        if (state.status === "answered") return credentials.find((c) => c.id === state.answer.credential)
+        if (state.status === "answered") return list[Number(state.answer.account)]
         if (state.status === "cancelled") return undefined
         await new Promise((resolve) => setTimeout(resolve, 500))
       }
@@ -120,26 +196,27 @@ export default Plugin.define({
     await ctx.tool.transform((editor) => {
       editor.add({
         name: "account_status",
-        description: "Show every saved credential per provider, which one is active, and which are cooling down after a rate limit.",
+        description: "Show the claude-agent accounts (pinned or automatic) and the saved credentials of other providers.",
         input: { type: "object", properties: {}, additionalProperties: false },
         execute: async () => ({ content: await status() }),
       })
 
       editor.add({
         name: "account_switch",
-        description: "Make a saved credential the active one. Takes its id or label as shown by account_status.",
+        description:
+          'Switch account. Takes "auto" for claude-agent rotation, a claude-agent folder name such as "work", or a saved credential id or label.',
         input: {
           type: "object",
-          properties: { credential: { type: "string", description: "Credential id or label" } },
-          required: ["credential"],
+          properties: { account: { type: "string", description: "auto, folder name, credential id or label" } },
+          required: ["account"],
           additionalProperties: false,
         },
         execute: async (input) => {
-          const wanted = (input as { credential: string }).credential
-          const credentials = await listCredentials()
-          const match = find(credentials, wanted)
-          if (match) return { content: await activate(match) }
-          return { content: `No credential with id or label "${wanted}". Available: ${describe(credentials) || "none"}.` }
+          const wanted = (input as { account: string }).account
+          const list = await choices()
+          const match = find(list, wanted)
+          if (match) return { content: await match.apply() }
+          return { content: `No account "${wanted}". Available: ${list.map((c) => c.label).join(", ") || "none"}.` }
         },
       })
     })
@@ -155,24 +232,24 @@ export default Plugin.define({
     await ctx.command.transform((editor) => {
       editor.add({
         name: "account_status",
-        description: "Show saved credentials and which one is active",
+        description: "Show which account is in use",
         execute: async ({ sessionID }) => {
           await say(sessionID, "/account_status", await status())
         },
       })
       editor.add({
         name: "account_switch",
-        description: "Activate a saved credential: /account_switch <id or label>",
+        description: "Switch account: /account_switch <auto | work | private | credential>",
         execute: async ({ sessionID, prompt }) => {
           const wanted = prompt.text.trim()
-          const credentials = await listCredentials()
-          if (credentials.length === 0) return void (await say(sessionID, "/account_switch", "No saved credentials."))
-          let target = wanted ? find(credentials, wanted) : undefined
+          const list = await choices()
+          if (list.length === 0) return void (await say(sessionID, "/account_switch", "No accounts to switch between."))
+          let target = wanted ? find(list, wanted) : undefined
           if (!target) {
-            const title = wanted ? `No credential "${wanted}". Pick one:` : "Switch to which account?"
-            target = await ask(sessionID, title, credentials)
+            const title = wanted ? `No account "${wanted}". Pick one:` : "Switch to which account?"
+            target = await ask(sessionID, title, list)
           }
-          await say(sessionID, "/account_switch", target ? await activate(target) : "No account selected.")
+          await say(sessionID, "/account_switch", target ? await target.apply() : "No account selected.")
         },
       })
     })

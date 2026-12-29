@@ -4,7 +4,10 @@ import plugin from "./index.js"
 
 type Handler = (event: any) => Promise<void> | void
 
-function fakeContext(credentialIDs: string[], activeID: string) {
+const PRIVATE = "~/.claude-opencode-private"
+const WORK = "~/.claude-opencode-work"
+
+function fakeContext(credentialIDs: string[], activeID: string, folders: string[] = []) {
   let active = activeID
   const hooks = new Map<string, Handler>()
   const tools = new Map<string, (input: unknown) => Promise<{ content: string }>>()
@@ -12,17 +15,31 @@ function fakeContext(credentialIDs: string[], activeID: string) {
   const commands = new Map<string, (input: any) => Promise<void>>()
   const synthetic: string[] = []
   const forms: any[] = []
+  const store = new Map<string, unknown>()
   let formAnswer: string | undefined
+  let modelTransform: ((editor: any) => void) | undefined
   const connections = credentialIDs.map((id) => ({ type: "credential", id, label: id.toUpperCase(), method: "key" }))
   const ctx: any = {
     options: {},
+    storage: {
+      get: async (key: string) => store.get(key),
+      set: async (key: string, value: unknown) => void store.set(key, value),
+      remove: async (key: string) => void store.delete(key),
+    },
+    provider: {
+      get: async () => ({ data: { settings: folders.length ? { configDir: folders } : undefined } }),
+    },
+    model: {
+      transform: async (cb: (editor: any) => void) => void (modelTransform = cb),
+      reload: async () => {},
+    },
     session: {
       hook: async (name: string, handler: Handler) => void hooks.set(name, handler),
       synthetic: async ({ text }: { text: string }) => void synthetic.push(text),
       form: {
         create: async (form: any) => (forms.push(form), { id: "f1" }),
         get: async () => ({
-          state: formAnswer ? { status: "answered", answer: { credential: formAnswer } } : { status: "cancelled" },
+          state: formAnswer ? { status: "answered", answer: { account: formAnswer } } : { status: "cancelled" },
         }),
         cancel: async () => {},
       },
@@ -47,7 +64,31 @@ function fakeContext(credentialIDs: string[], activeID: string) {
         cb({ add: (tool: any) => void tools.set(tool.name, tool.execute) }),
     },
   }
-  return { ctx, hooks, tools, activated, commands, synthetic, forms, answerWith: (id?: string) => void (formAnswer = id) }
+  // Replays the plugin's model transform on a claude-agent model configured with all folders.
+  const configDirAfterTransform = () => {
+    let result: unknown = folders
+    modelTransform?.({
+      list: () => [{ id: "sonnet" }],
+      update: (_provider: string, _id: string, fn: (draft: any) => void) => {
+        const draft = { settings: { configDir: folders } }
+        fn(draft)
+        result = draft.settings.configDir
+      },
+    })
+    return result
+  }
+  return {
+    ctx,
+    hooks,
+    tools,
+    activated,
+    commands,
+    synthetic,
+    forms,
+    store,
+    configDirAfterTransform,
+    answerWith: (index?: string) => void (formAnswer = index),
+  }
 }
 
 const sendRequest = (hooks: Map<string, Handler>, sessionID: string) =>
@@ -118,9 +159,14 @@ test("account_status marks active and cooling credentials; account_switch activa
   assert.match(status, /a {2}A {2}\[rate-limited, \d+s left\]/)
   assert.match(status, /b {2}B {2}\[active\]/)
 
-  await tools.get("account_switch")!({ credential: "A" })
+  await tools.get("account_switch")!({ account: "A" })
   assert.deepEqual(activated, ["b", "a"])
-  assert.match((await tools.get("account_switch")!({ credential: "zzz" })).content, /No credential/)
+})
+
+test("account_switch tool lists the available accounts when nothing matches", async () => {
+  const { ctx, tools } = fakeContext(["a", "b"], "a")
+  await plugin.setup(ctx)
+  assert.match((await tools.get("account_switch")!({ account: "zzz" })).content, /Available: anthropic: A, anthropic: B/)
 })
 
 test("/account_status relays the status", async () => {
@@ -141,10 +187,10 @@ test("/account_switch matches id, label or a unique substring without asking", a
 test("/account_switch without argument asks which account and activates the answer", async () => {
   const { ctx, commands, activated, forms, answerWith, synthetic } = fakeContext(["a", "b"], "a")
   await plugin.setup(ctx)
-  answerWith("b")
+  answerWith("1")
   await commands.get("account_switch")!({ sessionID: "s1", prompt: { text: "" } })
   assert.equal(forms.length, 1)
-  assert.deepEqual(forms[0].fields[0].options.map((o: any) => o.value), ["a", "b"])
+  assert.deepEqual(forms[0].fields[0].options.map((o: any) => o.label), ["anthropic: A", "anthropic: B"])
   assert.deepEqual(activated, ["b"])
   assert.match(synthetic[0], /Switched anthropic to B/)
 })
@@ -152,9 +198,9 @@ test("/account_switch without argument asks which account and activates the answ
 test("/account_switch with an unknown name offers the available accounts", async () => {
   const { ctx, commands, activated, forms, answerWith } = fakeContext(["a", "b"], "a")
   await plugin.setup(ctx)
-  answerWith("a")
+  answerWith("0")
   await commands.get("account_switch")!({ sessionID: "s1", prompt: { text: "zzz" } })
-  assert.match(forms[0].title, /No credential "zzz"/)
+  assert.match(forms[0].title, /No account "zzz"/)
   assert.equal(forms[0].fields[0].options.length, 2)
   assert.deepEqual(activated, ["a"])
 })
@@ -167,8 +213,37 @@ test("a cancelled form changes nothing", async () => {
   assert.match(synthetic[0], /No account selected/)
 })
 
-test("account_switch tool lists the available accounts when nothing matches", async () => {
-  const { ctx, tools } = fakeContext(["a", "b"], "a")
+test("claude-agent folders show up as accounts and are automatic by default", async () => {
+  const { ctx, tools, configDirAfterTransform } = fakeContext([], "", [PRIVATE, WORK])
   await plugin.setup(ctx)
-  assert.match((await tools.get("account_switch")!({ credential: "zzz" })).content, /Available: anthropic: A, anthropic: B/)
+  const status = (await tools.get("account_status")!({})).content
+  assert.match(status, /claude-agent: automatic/)
+  assert.match(status, /\n {2}private\n {2}work$/)
+  assert.deepEqual(configDirAfterTransform(), [PRIVATE, WORK])
+})
+
+test("switching to a folder pins configDir to it; auto restores rotation", async () => {
+  const { ctx, tools, store, configDirAfterTransform } = fakeContext([], "", [PRIVATE, WORK])
+  await plugin.setup(ctx)
+
+  assert.equal((await tools.get("account_switch")!({ account: "work" })).content, "claude-agent pinned to work.")
+  assert.equal(store.get("pin"), WORK)
+  assert.deepEqual(configDirAfterTransform(), [WORK])
+  assert.match((await tools.get("account_status")!({})).content, /pinned to work\n {2}private\n {2}work {2}\[pinned\]/)
+
+  assert.equal((await tools.get("account_switch")!({ account: "auto" })).content, "claude-agent set to automatic rotation.")
+  assert.equal(store.has("pin"), false)
+  assert.deepEqual(configDirAfterTransform(), [PRIVATE, WORK])
+})
+
+test("a stored pin is applied on load and ignored once its folder is gone from the config", async () => {
+  const pinned = fakeContext([], "", [PRIVATE, WORK])
+  pinned.store.set("pin", PRIVATE)
+  await plugin.setup(pinned.ctx)
+  assert.deepEqual(pinned.configDirAfterTransform(), [PRIVATE])
+
+  const stale = fakeContext([], "", [WORK])
+  stale.store.set("pin", PRIVATE)
+  await plugin.setup(stale.ctx)
+  assert.deepEqual(stale.configDirAfterTransform(), [WORK])
 })
