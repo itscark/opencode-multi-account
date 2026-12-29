@@ -29,6 +29,7 @@ export default plugin.defineWindow((ctx) => {
   const Server = ctx.GetService("Server")
   const Sessions = ctx.GetService("Sessions")
   const Popover = ctx.GetService("Popover")
+  const Composer = ctx.GetService("Composer")
   const System = ctx.GetService("System")
   const I18n = ctx.GetService("I18n")
   const changed = ctx.CreateSignal()
@@ -67,6 +68,15 @@ export default plugin.defineWindow((ctx) => {
       unanswered.set(directory, res.error ?? `the server answered with status ${res.status}`)
     }
     changed.Fire()
+  }
+  // The account the chat's next request goes out with, which depends on the provider of the model picked in the
+  // composer: the server only knows which Claude account the chat would use.
+  const mineOf = (accounts: Account[], directory: string, sessionId?: string) => {
+    const provider = Composer.Model()?.providerId
+    if (provider === "openai") return accounts.find((account) => account.provider === "openai" && account.active)?.id
+    if (provider && provider !== "claude-agent") return undefined
+    // Until the chat's own account is known, a pinned one is it.
+    return chatAccount.get(chatKey(directory, sessionId)) ?? accounts.find((account) => account.pinned)?.id
   }
   const refreshRouted = () => refresh(Sessions.Routed()?.directory, Sessions.Routed()?.id)
 
@@ -161,8 +171,7 @@ export default plugin.defineWindow((ctx) => {
       const accounts = usage.get(directory) ?? []
       const problem = unanswered.get(directory)
       if (accounts.length === 0 && !problem) return null
-      // Until the chat's own account is known, a pinned one is it.
-      const mine = chatAccount.get(chatKey(directory, sessionId)) ?? accounts.filter((account) => account.pinned)[0]?.id
+      const mine = mineOf(accounts, directory, sessionId)
       const key = `usage-${sessionId ?? "draft"}`
       return ui.row({ w: "full" }, [
         ui.row(
@@ -202,11 +211,12 @@ export default plugin.defineWindow((ctx) => {
       const directory = props.data?.directory
       if (!directory) return null
       const sessionId = props.data?.sessionId
-      return view.Memo("menu", `${chatKey(directory, sessionId)}:${changed.Version()}`, () => {
+      const provider = Composer.Model()?.providerId
+      return view.Memo("menu", `${chatKey(directory, sessionId)}:${provider}:${changed.Version()}`, () => {
         const accounts = usage.get(directory) ?? []
         const claude = accounts.filter((account) => account.provider === "claude-agent")
         const openai = accounts.filter((account) => account.provider === "openai")
-        const mine = chatAccount.get(chatKey(directory, sessionId))
+        const mine = mineOf(accounts, directory, sessionId)
         const row = (account: Account) => {
           const spent = full(account)
           return ui.col(
@@ -221,7 +231,6 @@ export default plugin.defineWindow((ctx) => {
                 ? { opacity: 0.6, cursor: "not-allowed", help: `Limit reached${spent.resetsAt ? `, ${resets(spent.resetsAt)}` : ""}` }
                 : account.pinned || account.active
                   ? {
-                      cursor: "not-allowed",
                       help: account.provider === "openai" ? "OpenAI models use this login" : "Claude models stay on this account",
                     }
                   : {
