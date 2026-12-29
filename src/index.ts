@@ -3,7 +3,7 @@ import { Rpc } from "@opencode/plugin/rpc"
 import type { Model } from "@opencode/schema/model"
 import { existsSync } from "node:fs"
 import { chatAccount } from "./chat.js"
-import { CODEX_METHODS, emailName, fetchCodexUsage, SHARED_METHOD, USAGE_PAGE } from "./codex.js"
+import { CODEX_METHODS, emailName, fetchCodexUsage, SHARED_METHOD, USAGE_PAGE } from "./chatgpt.js"
 import { absolute, fetchUsage, login, Refusal, settle, span, type Usage } from "./usage.js"
 
 const DEFAULT_COOLDOWN_MS = 5 * 60_000

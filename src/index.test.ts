@@ -795,7 +795,7 @@ test("Codex windows are labelled by their length; a missing window is left out a
   await plugin.setup(ctx)
 
   assert.deepEqual(await listed(rpc), [["openai", "cred_a", "CRED_A", true, ["7d 100"]]])
-  const { windowLabel } = await import("./codex.js")
+  const { windowLabel } = await import("./chatgpt.js")
   assert.equal(windowLabel(10800), "3h")
   assert.equal(windowLabel(86400 * 30), "30d")
 })
