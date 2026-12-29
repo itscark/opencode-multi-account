@@ -1,8 +1,59 @@
 import { Plugin } from "@opencode/plugin"
+import { Rpc } from "@opencode/plugin/rpc"
 import type { Model } from "@opencode/schema/model"
+import { fetchUsage, settle, span, type Usage } from "./usage.js"
 
 const DEFAULT_COOLDOWN_MS = 5 * 60_000
+const USAGE_TTL_MS = 60_000
 const CLAUDE_AGENT = "claude-agent"
+
+// Called by the desktop pill in `gui/`, which names the RPC and its methods as plain strings.
+const AccountRpc = Rpc.define({
+  id: "multi-account",
+  methods: {
+    usage: {
+      input: { type: "object", additionalProperties: false },
+      output: {
+        type: "object",
+        properties: {
+          accounts: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                folder: { type: "string" },
+                name: { type: "string" },
+                pinned: { type: "boolean" },
+                fetchedAt: { type: "number" },
+                error: { type: "string" },
+                limits: {
+                  type: "array",
+                  items: {
+                    type: "object",
+                    properties: { label: { type: "string" }, percent: { type: "number" }, resetsAt: { type: "number" } },
+                    required: ["label", "percent"],
+                  },
+                },
+              },
+              required: ["folder", "name", "pinned", "limits"],
+            },
+          },
+        },
+        required: ["accounts"],
+      },
+    },
+    switch: {
+      input: {
+        type: "object",
+        properties: { account: { type: "string" } },
+        required: ["account"],
+        additionalProperties: false,
+      },
+      output: { type: "object", properties: { message: { type: "string" } }, required: ["message"] },
+    },
+  },
+  events: {},
+})
 
 // "~/.claude-opencode-work" -> "work"
 const folderName = (folder: string) => {
@@ -120,14 +171,65 @@ export default Plugin.define({
       return pinned && folders.includes(pinned) ? pinned : undefined
     }
 
-    const status = async () => {
-      const lines: string[] = []
+    const failed = new Map<string, { at: number; reason: string }>()
+
+    // The last answer is kept in storage, so an account whose usage cannot be read still shows what is known of it,
+    // next to the reason why it is not current.
+    const usageOf = async (folder: string) => {
+      const key = `usage:${folder}`
+      let usage = (await ctx.storage.get(key)) as unknown as Usage | undefined
+      if (Date.now() - Math.max(usage?.fetchedAt ?? 0, failed.get(folder)?.at ?? 0) >= USAGE_TTL_MS) {
+        const fresh = await fetchUsage(folder).catch((error: unknown) => {
+          failed.set(folder, { at: Date.now(), reason: error instanceof Error ? error.message : String(error) })
+        })
+        if (fresh) await ctx.storage.set(key, (usage = fresh))
+      }
+      const failure = failed.get(folder)
+      return {
+        usage: usage && settle(usage),
+        error: failure && failure.at > (usage?.fetchedAt ?? 0) ? failure.reason : undefined,
+      }
+    }
+
+    const accounts = async () => {
       const current = await currentPin()
-      if (folders.length > 0) {
-        lines.push(
-          `${CLAUDE_AGENT}: ${current ? `pinned to ${folderName(current)}` : "automatic, rotates on a usage limit"}`,
-          ...folders.map((folder) => `  ${folderName(folder)}${folder === current ? "  [pinned]" : ""}`),
+      return Promise.all(
+        folders.map(async (folder) => ({
+          folder,
+          name: folderName(folder),
+          pinned: folder === current,
+          ...(await usageOf(folder)),
+        })),
+      )
+    }
+
+    // Markdown, because the chat renders the answer as such: plain line breaks would run together.
+    const status = async () => {
+      const blocks: string[] = []
+      const list = await accounts()
+      if (list.length > 0) {
+        const now = Date.now()
+        const current = list.find((account) => account.pinned)
+        // Accounts need not share their limits: a model's own window only exists on some plans.
+        const labels = [...new Set(list.flatMap((account) => account.usage?.limits.map((limit) => limit.label) ?? []))]
+        const rows = list.map((account) => {
+          const age = account.usage ? now - account.usage.fetchedAt : 0
+          return [
+            (account.pinned ? `**${account.name}** (pinned)` : account.name) + (age > 5 * 60_000 ? ` · ${span(age)} ago` : ""),
+            ...labels.map((label) => {
+              const limit = account.usage?.limits.find((candidate) => candidate.label === label)
+              if (!limit) return "–"
+              return `${Math.round(limit.percent)}%${limit.resetsAt ? ` · resets in ${span(limit.resetsAt - now)}` : ""}`
+            }),
+          ]
+        })
+        const head = ["Account", ...labels]
+        blocks.push(
+          `**${CLAUDE_AGENT}** · ${current ? `pinned to **${current.name}**` : "automatic, rotates on a usage limit"}`,
+          [head, head.map(() => "---"), ...rows].map((cells) => `| ${cells.join(" | ")} |`).join("\n"),
         )
+        const problems = list.flatMap((account) => (account.error ? [`- ⚠️ **${account.name}**: usage not updated – ${account.error}`] : []))
+        if (problems.length > 0) blocks.push(problems.join("\n"))
       }
       const { data: integrations } = await ctx.integration.list()
       for (const integration of integrations) {
@@ -135,18 +237,18 @@ export default Plugin.define({
         const credentials = integration.connections.flatMap((c) => (c.type === "credential" ? [c] : []))
         if (credentials.length === 0) continue
         const active = await ctx.integration.connection.active(integration.id)
-        lines.push(`${integration.id}:`)
-        for (const credential of credentials) {
+        const items = credentials.map((credential) => {
           const marks = [
             active?.type === "credential" && active.id === credential.id ? "active" : undefined,
             isCooling(credential.id)
               ? `rate-limited, ${Math.ceil(((coolingUntil.get(credential.id) ?? 0) - Date.now()) / 1000)}s left`
               : undefined,
           ].filter(Boolean)
-          lines.push(`  ${credential.id}  ${credential.label}${marks.length ? `  [${marks.join(", ")}]` : ""}`)
-        }
+          return `- ${credential.label} (\`${credential.id}\`)${marks.length ? ` · ${marks.join(", ")}` : ""}`
+        })
+        blocks.push(`**${integration.id}**`, items.join("\n"))
       }
-      return lines.length ? lines.join("\n") : "No accounts found."
+      return blocks.length ? blocks.join("\n\n") : "No accounts found."
     }
 
     type Choice = { label: string; names: string[]; apply: () => Promise<string> }
@@ -187,6 +289,12 @@ export default Plugin.define({
       if (exact.length === 1) return exact[0]
       const part = list.filter((c) => c.names.some((n) => n.toLowerCase().includes(w)))
       return part.length === 1 ? part[0] : undefined
+    }
+
+    const switchTo = async (wanted: string) => {
+      const list = await choices()
+      const match = find(list, wanted)
+      return match ? match.apply() : `No account "${wanted}". Available: ${list.map((c) => c.label).join(", ") || "none"}.`
     }
 
     // Shows a selection form in the session and waits up to two minutes for the answer.
@@ -232,14 +340,20 @@ export default Plugin.define({
           required: ["account"],
           additionalProperties: false,
         },
-        execute: async (input) => {
-          const wanted = (input as { account: string }).account
-          const list = await choices()
-          const match = find(list, wanted)
-          if (match) return { content: await match.apply() }
-          return { content: `No account "${wanted}". Available: ${list.map((c) => c.label).join(", ") || "none"}.` }
-        },
+        execute: async (input) => ({ content: await switchTo((input as { account: string }).account) }),
       })
+    })
+
+    await ctx.rpc.register(AccountRpc, {
+      usage: async () => ({
+        accounts: (await accounts()).map(({ usage, error, ...account }) => ({
+          ...account,
+          limits: usage?.limits ?? [],
+          ...(usage ? { fetchedAt: usage.fetchedAt } : {}),
+          ...(error ? { error } : {}),
+        })),
+      }),
+      switch: async (input) => ({ message: await switchTo((input as { account: string }).account) }),
     })
 
     // synthetic input always starts the agent, so tell it to relay the text instead of treating it as a task.

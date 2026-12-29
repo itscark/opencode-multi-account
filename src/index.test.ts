@@ -1,11 +1,45 @@
 import assert from "node:assert/strict"
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { test } from "node:test"
 import plugin from "./index.js"
+import { keychainService } from "./usage.js"
 
 type Handler = (event: any) => Promise<void> | void
 
 const PRIVATE = "~/.claude-opencode-private"
 const WORK = "~/.claude-opencode-work"
+
+// The plugin reads Claude Code logins from the account folders: an empty home keeps real ones out of the tests.
+const HOME = mkdtempSync(join(tmpdir(), "multi-account-"))
+process.env.HOME = HOME
+delete process.env.CLAUDE_CONFIG_DIR
+
+const MINUTE = 60_000
+const HOUR = 60 * MINUTE
+
+// Signs a folder in by writing the credentials file Claude Code would. Returns the folder as configured.
+const login = (name: string, expiresAt = Date.now() + HOUR) => {
+  mkdirSync(join(HOME, `.claude-${name}`))
+  writeFileSync(join(HOME, `.claude-${name}`, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "t", expiresAt } }))
+  return `~/.claude-${name}`
+}
+
+const usageRequests: string[] = []
+let usageStatus = 200
+const limit = (group: string, percent: number, resetsIn: number, model?: string) => ({
+  kind: model ? `${group}_scoped` : group,
+  group,
+  percent,
+  resets_at: new Date(Date.now() + resetsIn).toISOString(),
+  scope: model ? { model: { display_name: model } } : null,
+})
+globalThis.fetch = (async (url: string) => {
+  usageRequests.push(url)
+  const limits = [limit("session", 44, 53 * MINUTE), limit("weekly", 51, 112 * HOUR), limit("weekly", 4, 112 * HOUR, "Opus")]
+  return new Response(JSON.stringify({ limits }), { status: usageStatus })
+}) as typeof fetch
 
 function fakeContext(
   credentialIDs: string[],
@@ -18,6 +52,7 @@ function fakeContext(
   const tools = new Map<string, (input: unknown) => Promise<{ content: string }>>()
   const activated: string[] = []
   const commands = new Map<string, (input: any) => Promise<void>>()
+  const rpc: Record<string, (input: any) => Promise<any>> = {}
   const synthetic: string[] = []
   const forms: any[] = []
   let formAnswer: string | undefined
@@ -69,6 +104,7 @@ function fakeContext(
       transform: async (cb: (editor: any) => void) =>
         cb({ add: (tool: any) => void tools.set(tool.name, tool.execute) }),
     },
+    rpc: { register: async (_definition: unknown, handlers: typeof rpc) => void Object.assign(rpc, handlers) },
   }
   // Replays the plugin's model transform on a claude-agent model configured with all folders.
   const configDirAfterTransform = () => {
@@ -103,6 +139,7 @@ function fakeContext(
     tools,
     activated,
     commands,
+    rpc,
     synthetic,
     forms,
     store,
@@ -176,8 +213,7 @@ test("account_status marks active and cooling credentials; account_switch activa
   await failWith429(hooks, "s1")
 
   const status = (await tools.get("account_status")!({})).content
-  assert.match(status, /a {2}A {2}\[rate-limited, \d+s left\]/)
-  assert.match(status, /b {2}B {2}\[active\]/)
+  assert.match(status, /^\*\*anthropic\*\*\n\n- A \(`a`\) · rate-limited, \d+s left\n- B \(`b`\) · active$/)
 
   await tools.get("account_switch")!({ account: "A" })
   assert.deepEqual(activated, ["b", "a"])
@@ -193,7 +229,7 @@ test("/account_status relays the status", async () => {
   const { ctx, commands, synthetic } = fakeContext(["a", "b"], "a")
   await plugin.setup(ctx)
   await commands.get("account_status")!({ sessionID: "s1", prompt: { text: "" } })
-  assert.match(synthetic[0], /a {2}A {2}\[active\]/)
+  assert.match(synthetic[0], /- A \(`a`\) · active/)
 })
 
 test("/account_switch matches id, label or a unique substring without asking", async () => {
@@ -237,8 +273,7 @@ test("claude-agent folders show up as accounts and are automatic by default", as
   const { ctx, tools, configDirAfterTransform } = fakeContext([], "", [PRIVATE, WORK])
   await plugin.setup(ctx)
   const status = (await tools.get("account_status")!({})).content
-  assert.match(status, /claude-agent: automatic/)
-  assert.match(status, /\n {2}private\n {2}work$/)
+  assert.match(status, /^\*\*claude-agent\*\* · automatic, rotates on a usage limit\n\n\| Account \|\n\| --- \|\n\| private \|\n\| work \|\n\n/)
   assert.deepEqual(configDirAfterTransform(), [PRIVATE, WORK])
 })
 
@@ -249,7 +284,7 @@ test("switching to a folder pins configDir to it; auto restores rotation", async
   assert.equal((await tools.get("account_switch")!({ account: "work" })).content, "claude-agent pinned to work.")
   assert.equal(store.get("pin"), WORK)
   assert.deepEqual(configDirAfterTransform(), [WORK])
-  assert.match((await tools.get("account_status")!({})).content, /pinned to work\n {2}private\n {2}work {2}\[pinned\]/)
+  assert.match((await tools.get("account_status")!({})).content, /pinned to \*\*work\*\*\n\n\| Account \|\n\| --- \|\n\| private \|\n\| \*\*work\*\* \(pinned\) \|\n/)
 
   assert.equal((await tools.get("account_switch")!({ account: "auto" })).content, "claude-agent set to automatic rotation.")
   assert.equal(store.has("pin"), false)
@@ -299,4 +334,80 @@ test("the last claude-agent model list is replayed once the connection is gone",
   const disconnected = fakeContext([], "", [PRIVATE, WORK], store)
   await plugin.setup(disconnected.ctx)
   assert.deepEqual(disconnected.providerAfterTransform().models, [{ id: "sonnet" }, { id: "haiku" }])
+})
+
+test("account_status shows each claude-agent account's usage and asks for it at most once a minute", async () => {
+  const { ctx, tools } = fakeContext([], "", [login("max"), login("team")])
+  await plugin.setup(ctx)
+  usageRequests.length = 0
+
+  const status = (await tools.get("account_status")!({})).content
+  assert.match(
+    status,
+    /\n\n\| Account \| 5h \| 7d \| 7d Opus \|\n\| --- \| --- \| --- \| --- \|\n\| max \| 44% · resets in 53m \| 51% · resets in 4d 16h \| 4% · resets in 4d 16h \|\n\| team \| 44% /,
+  )
+  await tools.get("account_status")!({})
+  assert.equal(usageRequests.length, 2)
+})
+
+test("an account whose usage cannot be read says why, and is not asked again within the minute", async () => {
+  const { ctx, tools, rpc } = fakeContext([], "", [login("denied"), "~/.claude-nobody"])
+  await plugin.setup(ctx)
+  usageRequests.length = 0
+  usageStatus = 401
+  const status = (await tools.get("account_status")!({})).content
+  const { accounts } = await rpc.usage({})
+  usageStatus = 200
+
+  assert.match(
+    status,
+    /\| denied \|\n\| nobody \|\n\n- ⚠️ \*\*denied\*\*: usage not updated – Anthropic answered with status 401\n- ⚠️ \*\*nobody\*\*: usage not updated – no Claude subscription login found in the folder$/,
+  )
+  assert.deepEqual(accounts.map((account: any) => account.error), [
+    "Anthropic answered with status 401",
+    "no Claude subscription login found in the folder",
+  ])
+  assert.equal(usageRequests.length, 1)
+})
+
+test("an expired login is not used; the last known usage stays, with windows past their reset emptied", async () => {
+  const idle = login("idle", Date.now() - 1)
+  const known = {
+    fetchedAt: Date.now() - 3 * HOUR,
+    limits: [
+      { label: "5h", percent: 80, resetsAt: Date.now() - MINUTE },
+      { label: "7d", percent: 97, resetsAt: Date.now() + 16 * HOUR },
+    ],
+  }
+  const { ctx, tools } = fakeContext([], "", [idle, login("fresh")], new Map([[`usage:${idle}`, known]]))
+  await plugin.setup(ctx)
+  usageRequests.length = 0
+
+  const status = (await tools.get("account_status")!({})).content
+  // The fresh account has a limit the idle one's stored usage lacks.
+  assert.match(status, /\n\| idle · 3h ago \| 0% \| 97% · resets in 16h \| – \|\n\| fresh \| 44% /)
+  assert.match(status, /\n\n- ⚠️ \*\*idle\*\*: usage not updated – login token expired, Claude Code renews it when the account is next used$/)
+  assert.equal(usageRequests.length, 1)
+})
+
+test("the default folder's Keychain entry carries no folder hash", () => {
+  assert.equal(keychainService(join(HOME, ".claude")), "Claude Code-credentials")
+  assert.match(keychainService(join(HOME, ".claude-work")), /^Claude Code-credentials-[0-9a-f]{8}$/)
+})
+
+test("the usage RPC lists the accounts with their limits, and its switch pins one", async () => {
+  const [one, two] = [login("one"), login("two")]
+  const { ctx, rpc, configDirAfterTransform } = fakeContext([], "", [one, two])
+  await plugin.setup(ctx)
+
+  assert.deepEqual(await rpc.switch({ account: two }), { message: "claude-agent pinned to two." })
+  assert.deepEqual(configDirAfterTransform(), [two])
+  const { accounts } = await rpc.usage({})
+  assert.deepEqual(
+    accounts.map((account: any) => [account.name, account.pinned, account.limits.map((l: any) => `${l.label} ${l.percent}`)]),
+    [
+      ["one", false, ["5h 44", "7d 51", "7d Opus 4"]],
+      ["two", true, ["5h 44", "7d 51", "7d Opus 4"]],
+    ],
+  )
 })

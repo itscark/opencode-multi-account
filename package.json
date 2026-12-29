@@ -4,11 +4,12 @@
   "description": "OpenCode V2 plugin that rotates to the next saved credential when a provider rate-limits the active one.",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./gui-experimental": "./gui/plugin.toml"
   },
-  "files": ["src"],
+  "files": ["src", "gui"],
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p gui",
     "test": "npm run typecheck && tsx --test \"src/**/*.test.ts\""
   },
   "repository": {
