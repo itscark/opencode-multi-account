@@ -20,9 +20,9 @@ The cooldown is read from the plugin option `cooldownMs` (milliseconds). Passing
 ## Tools
 
 - `account_status`: credentials per provider, which one is active, which are cooling down
-- `account_switch`: activate a credential by id or label
+- `account_switch`: activate a credential by id, label or unique part of a label
 
-Both exist as tools for the model and as slash commands (`/account_status`, `/account_switch <id or label>`). The commands reply through a short model turn that repeats the result.
+Both exist as tools for the model and as slash commands (`/account_status`, `/account_switch <id or label>`). `/account_switch` without a name, or with one that matches nothing, shows a selection form. The commands reply through a short model turn that repeats the result.
 
 ## Limits
 

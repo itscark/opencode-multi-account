@@ -11,12 +11,21 @@ function fakeContext(credentialIDs: string[], activeID: string) {
   const activated: string[] = []
   const commands = new Map<string, (input: any) => Promise<void>>()
   const synthetic: string[] = []
+  const forms: any[] = []
+  let formAnswer: string | undefined
   const connections = credentialIDs.map((id) => ({ type: "credential", id, label: id.toUpperCase(), method: "key" }))
   const ctx: any = {
     options: {},
     session: {
       hook: async (name: string, handler: Handler) => void hooks.set(name, handler),
       synthetic: async ({ text }: { text: string }) => void synthetic.push(text),
+      form: {
+        create: async (form: any) => (forms.push(form), { id: "f1" }),
+        get: async () => ({
+          state: formAnswer ? { status: "answered", answer: { credential: formAnswer } } : { status: "cancelled" },
+        }),
+        cancel: async () => {},
+      },
     },
     command: {
       transform: async (cb: (editor: any) => void) =>
@@ -38,7 +47,7 @@ function fakeContext(credentialIDs: string[], activeID: string) {
         cb({ add: (tool: any) => void tools.set(tool.name, tool.execute) }),
     },
   }
-  return { ctx, hooks, tools, activated, commands, synthetic }
+  return { ctx, hooks, tools, activated, commands, synthetic, forms, answerWith: (id?: string) => void (formAnswer = id) }
 }
 
 const sendRequest = (hooks: Map<string, Handler>, sessionID: string) =>
@@ -114,13 +123,52 @@ test("account_status marks active and cooling credentials; account_switch activa
   assert.match((await tools.get("account_switch")!({ credential: "zzz" })).content, /No credential/)
 })
 
-test("slash commands post status and switch result into the session", async () => {
-  const { ctx, commands, synthetic, activated } = fakeContext(["a", "b"], "a")
+test("/account_status relays the status", async () => {
+  const { ctx, commands, synthetic } = fakeContext(["a", "b"], "a")
   await plugin.setup(ctx)
   await commands.get("account_status")!({ sessionID: "s1", prompt: { text: "" } })
   assert.match(synthetic[0], /a {2}A {2}\[active\]/)
-  await commands.get("account_switch")!({ sessionID: "s1", prompt: { text: " b " } })
-  assert.deepEqual(activated, ["b"])
+})
+
+test("/account_switch matches id, label or a unique substring without asking", async () => {
+  const { ctx, commands, activated, forms } = fakeContext(["alpha", "beta"], "alpha")
+  await plugin.setup(ctx)
+  await commands.get("account_switch")!({ sessionID: "s1", prompt: { text: " BETA " } })
+  assert.deepEqual(activated, ["beta"])
+  assert.equal(forms.length, 0)
+})
+
+test("/account_switch without argument asks which account and activates the answer", async () => {
+  const { ctx, commands, activated, forms, answerWith, synthetic } = fakeContext(["a", "b"], "a")
+  await plugin.setup(ctx)
+  answerWith("b")
   await commands.get("account_switch")!({ sessionID: "s1", prompt: { text: "" } })
-  assert.match(synthetic[2], /Usage/)
+  assert.equal(forms.length, 1)
+  assert.deepEqual(forms[0].fields[0].options.map((o: any) => o.value), ["a", "b"])
+  assert.deepEqual(activated, ["b"])
+  assert.match(synthetic[0], /Switched anthropic to B/)
+})
+
+test("/account_switch with an unknown name offers the available accounts", async () => {
+  const { ctx, commands, activated, forms, answerWith } = fakeContext(["a", "b"], "a")
+  await plugin.setup(ctx)
+  answerWith("a")
+  await commands.get("account_switch")!({ sessionID: "s1", prompt: { text: "zzz" } })
+  assert.match(forms[0].title, /No credential "zzz"/)
+  assert.equal(forms[0].fields[0].options.length, 2)
+  assert.deepEqual(activated, ["a"])
+})
+
+test("a cancelled form changes nothing", async () => {
+  const { ctx, commands, activated, synthetic } = fakeContext(["a", "b"], "a")
+  await plugin.setup(ctx)
+  await commands.get("account_switch")!({ sessionID: "s1", prompt: { text: "" } })
+  assert.deepEqual(activated, [])
+  assert.match(synthetic[0], /No account selected/)
+})
+
+test("account_switch tool lists the available accounts when nothing matches", async () => {
+  const { ctx, tools } = fakeContext(["a", "b"], "a")
+  await plugin.setup(ctx)
+  assert.match((await tools.get("account_switch")!({ credential: "zzz" })).content, /Available: anthropic: A, anthropic: B/)
 })
