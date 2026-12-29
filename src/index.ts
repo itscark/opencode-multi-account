@@ -100,12 +100,20 @@ export default Plugin.define({
       })
     })
 
+    // synthetic input always starts the agent, so tell it to relay the text instead of treating it as a task.
+    const say = (sessionID: string, label: string, text: string) =>
+      ctx.session.synthetic({
+        sessionID,
+        description: label,
+        text: `Reply with exactly the following text, no commentary:\n\n${text}`,
+      })
+
     await ctx.command.transform((editor) => {
       editor.add({
         name: "account_status",
         description: "Show saved credentials and which one is active",
         execute: async ({ sessionID }) => {
-          await ctx.session.synthetic({ sessionID, text: await status() })
+          await say(sessionID, "/account_status", await status())
         },
       })
       editor.add({
@@ -113,7 +121,7 @@ export default Plugin.define({
         description: "Activate a saved credential: /account_switch <id or label>",
         execute: async ({ sessionID, prompt }) => {
           const wanted = prompt.text.trim()
-          await ctx.session.synthetic({ sessionID, text: wanted ? await switchTo(wanted) : "Usage: /account_switch <id or label>" })
+          await say(sessionID, "/account_switch", wanted ? await switchTo(wanted) : "Usage: /account_switch <id or label>")
         },
       })
     })
