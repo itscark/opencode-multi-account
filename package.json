@@ -1,38 +1,27 @@
 {
-  "name": "@rahadiana/opencode-multi-account",
-  "version": "1.0.7",
-  "description": "OpenCode plugin for managing multiple API accounts with automatic rotation when rate limits are reached.",
-  "main": "dist/index.js",
+  "name": "opencode-multi-account",
+  "version": "2.0.0",
+  "description": "OpenCode V2 plugin that rotates to the next saved credential when a provider rate-limits the active one.",
   "type": "module",
-  "keywords": [
-    "opencode",
-    "opencode-plugin",
-    "multi-account",
-    "rate-limit",
-    "api-rotation"
-  ],
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": ["src"],
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "build": "tsc -p tsconfig.json",
-    "prepublishOnly": "npm run build",
+    "typecheck": "tsc --noEmit",
     "test": "npm run typecheck && tsx --test \"src/**/*.test.ts\""
   },
-  "author": "rahadiana nugraha <rahadiana@gmail.com>",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/rahadiana/opencode-multi-account.git"
+    "url": "git+https://github.com/itscark/opencode-multi-account.git"
   },
-  "bugs": {
-    "url": "https://github.com/rahadiana/opencode-multi-account/issues"
-  },
-  "homepage": "https://github.com/rahadiana/opencode-multi-account#readme",
   "license": "MIT",
+  "dependencies": {
+    "@opencode/plugin": "^2.7.0"
+  },
   "devDependencies": {
     "@types/node": "^25.6.0",
     "tsx": "^4.20.6",
     "typescript": "^5.4.0"
-  },
-  "dependencies": {
-    "@opencode-ai/plugin": "latest"
   }
 }
