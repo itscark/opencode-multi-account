@@ -241,7 +241,7 @@ export default Plugin.define({
       })
       editor.add({
         name: "account_switch",
-        description: "Switch account: /account_switch <auto | work | private | credential>",
+        description: "Switch account: /account_switch <auto | folder name | credential>",
         execute: async ({ sessionID, prompt }) => {
           const wanted = prompt.text.trim()
           const list = await choices()
