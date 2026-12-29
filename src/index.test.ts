@@ -18,6 +18,7 @@ function fakeContext(credentialIDs: string[], activeID: string, folders: string[
   const store = new Map<string, unknown>()
   let formAnswer: string | undefined
   let modelTransform: ((editor: any) => void) | undefined
+  let providerTransform: ((editor: any) => void) | undefined
   const connections = credentialIDs.map((id) => ({ type: "credential", id, label: id.toUpperCase(), method: "key" }))
   const ctx: any = {
     options: {},
@@ -27,6 +28,7 @@ function fakeContext(credentialIDs: string[], activeID: string, folders: string[
       remove: async (key: string) => void store.delete(key),
     },
     provider: {
+      transform: async (cb: (editor: any) => void) => void (providerTransform = cb),
       get: async () => ({ data: { settings: folders.length ? { configDir: folders } : undefined } }),
     },
     model: {
@@ -77,9 +79,15 @@ function fakeContext(credentialIDs: string[], activeID: string, folders: string[
     })
     return result
   }
+  const activationAfterTransform = () => {
+    const provider: any = { activation: "auto" }
+    providerTransform?.({ get: () => ({}), update: (_id: string, fn: (draft: any) => void) => fn(provider) })
+    return provider.activation
+  }
   return {
     ctx,
     hooks,
+    activationAfterTransform,
     tools,
     activated,
     commands,
@@ -259,4 +267,10 @@ test("the selection form marks the current claude-agent choice", async () => {
     "claude-agent: private",
     "claude-agent: work (current)",
   ])
+})
+
+test("claude-agent is activated by the plugin so it works without a saved connection", async () => {
+  const { ctx, activationAfterTransform } = fakeContext([], "", [PRIVATE, WORK])
+  await plugin.setup(ctx)
+  assert.equal(activationAfterTransform(), "enabled")
 })

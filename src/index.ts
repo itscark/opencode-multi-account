@@ -30,6 +30,14 @@ export default Plugin.define({
     }
     await loadFolders()
 
+    // Without a saved connection OpenCode hides the provider; `configDir` is all claude-agent needs.
+    await ctx.provider.transform((editor) => {
+      if (!editor.get(CLAUDE_AGENT)) return
+      editor.update(CLAUDE_AGENT, (provider) => {
+        provider.activation = "enabled"
+      })
+    })
+
     await ctx.model.transform((editor) => {
       const folder = pinned
       if (!folder || !folders.includes(folder)) return
