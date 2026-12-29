@@ -221,7 +221,10 @@ export default plugin.defineWindow((ctx) => {
                 : {
                     hover: "surface-hover",
                     cursor: "pointer",
-                    help: account.provider === "openai" ? "Click to use this login" : "Click to stay on this account",
+                    help:
+                      account.provider === "openai"
+                        ? "OpenAI models use the login you click; this chat keeps its model"
+                        : "Claude models stay on the account you click; this chat keeps its model",
                     onPress: () => void switchTo(account.id, directory, sessionId),
                   }),
             },
