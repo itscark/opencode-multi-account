@@ -4,5 +4,5 @@ name = "Multi Account"
 version = "2.0.0"
 contract = "1.22"
 entry = "init.ts"
-description = "Shows each Claude account's usage above the composer and switches between them"
+description = "Shows each Claude and Codex account's usage above the composer and switches between them"
 capabilities = ["server-rpc"]

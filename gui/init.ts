@@ -2,8 +2,9 @@ import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
 
 type Limit = { label: string; percent: number; resetsAt?: number }
-// `chat` marks the account the chat asked for uses. `error` says why the limits are not current; they are then the
-// last ones known, or none.
+// `id` is a claude-agent folder or an openai credential. `chat` marks the claude-agent account the chat asked for uses,
+// `active` the openai login every chat uses. `error` says why the limits are not current; they are then the last ones
+// known, or none.
 type Account = { id: string; provider: string; active: boolean; name: string; pinned: boolean; chat: boolean; fetchedAt?: number; error?: string; limits: Limit[] }
 
 const RPC = "multi-account"
@@ -15,6 +16,9 @@ const level = (percent: number) => (percent >= 90 ? "danger" : percent >= 75 ? "
 // The limit closest to running out decides how full an account is.
 const fullest = (account: Account) =>
   account.limits.reduce<Limit | undefined>((top, limit) => (top && top.percent >= limit.percent ? top : limit), undefined)
+
+// The plugin's own `icons/claude.svg` and `icons/openai.svg`.
+const logo = (account: Account) => (account.provider === "openai" ? "openai" : "claude")
 
 export default plugin.defineWindow((ctx) => {
   const Server = ctx.GetService("Server")
@@ -84,7 +88,7 @@ export default plugin.defineWindow((ctx) => {
 
   const age = (fetchedAt: number) => {
     const minutes = Math.round((Date.now() - fetchedAt) / MINUTE)
-    // The server asks Anthropic every five minutes, so only older figures are marked with their age.
+    // The server asks for usage every five minutes, so only older figures are marked with their age.
     if (minutes < 10) return null
     return minutes < 60 ? I18n.RelativeTime(-minutes, "minute") : I18n.RelativeTime(-Math.round(minutes / 60), "hour")
   }
@@ -106,25 +110,34 @@ export default plugin.defineWindow((ctx) => {
   const notice = (text: string) =>
     ui.row({ w: "full", gap: 6 }, [warning(), ui.text(text, { size: 11, color: "status-warning", wrap: true, grow: 1 })])
 
-  const heading = (title: string, badge: string | false, note: string | null) =>
+  const heading = (title: string, badge: string | false, note: string | null, icon?: string) =>
     ui.row({ w: "full", justify: "between", align: "center" }, [
       ui.row({ gap: 6, align: "center" }, [
+        icon ? ui.icon(icon, { size: 14 }) : null,
         ui.text(title, { size: 13, weight: "semibold" }),
         badge ? ui.badge({ text: badge, variant: "accent" }) : null,
       ]),
       note ? ui.text(note, { size: 11, color: "text-weaker" }) : null,
     ])
 
-  // "◔ work 7d 52%": the fullest limit as a ring and a figure, both in the color of its level. Usage that could not
-  // be loaded shows a warning in the ring's place, and what was last known loses its color. `mine` is the account the
-  // chat uses, whose name stands out.
+  // "✳ work ◔ 7d 52%": the provider's logo, the name, and the fullest limit as a ring and a figure, both in the color of
+  // its level. Usage that could not be loaded shows a warning in the ring's place, and what was last known loses its
+  // color. The name of the account the chat uses, and of the active openai login, stands out.
   const chip = (account: Account, mine: boolean) => {
     const top = fullest(account)
     const color = top && !account.error ? (`status-${level(top.percent)}` as const) : "text-weaker"
-    const help = account.error ? `Not updated: ${account.error}` : mine ? "This chat uses this account" : undefined
+    const strong = mine || account.active
+    const help = account.error
+      ? `Not updated: ${account.error}`
+      : mine
+        ? "This chat uses this account"
+        : account.active
+          ? "OpenAI models use this login"
+          : undefined
     return ui.row({ key: account.id, gap: 6, align: "center", help }, [
+      ui.icon(logo(account), { size: 14, color: strong ? "text-strong" : "text-weak" }),
+      ui.text(account.name, { size: 13, color: strong ? "text-strong" : "text-weak" }),
       account.error ? warning() : top ? ui.progressCircle({ percentage: top.percent, progress: color }) : null,
-      ui.text(account.name, { size: 13, color: mine ? "text-strong" : "text-weak" }),
       top ? ui.text(top.label, { size: 13, color: "text-weaker" }) : null,
       top ? ui.text(`${Math.round(top.percent)}%`, { size: 13, tabular: true, color }) : null,
     ])
@@ -157,7 +170,7 @@ export default plugin.defineWindow((ctx) => {
             hover: "surface-hover",
             cursor: "pointer",
             role: "button",
-            label: "Claude account usage",
+            label: "Account usage",
             focusable: true,
             onPress: () => Popover.Toggle({ id: "usage", anchorKey: key, side: "top", gap: 6, data: { directory, sessionId } }),
           },
@@ -184,6 +197,7 @@ export default plugin.defineWindow((ctx) => {
       const sessionId = props.data?.sessionId
       return view.Memo("menu", `${chatKey(directory, sessionId)}:${changed.Version()}`, () => {
         const accounts = usage.get(directory) ?? []
+        const claude = accounts.filter((account) => account.provider === "claude-agent")
         const mine = chatAccount.get(chatKey(directory, sessionId))
         const row = (account: string, children: (UiNode | null)[]) =>
           ui.col(
@@ -207,15 +221,16 @@ export default plugin.defineWindow((ctx) => {
             row(account.id, [
               heading(
                 account.name,
-                account.pinned ? "pinned" : account.id === mine && "this chat",
+                account.pinned ? "pinned" : account.id === mine ? "this chat" : account.active && "active",
                 account.fetchedAt ? age(account.fetchedAt) : "no usage data",
+                logo(account),
               ),
               account.error ? notice(`Not updated: ${account.error}`) : null,
               ...account.limits.map(meter),
             ]),
           ),
-          accounts.length > 1
-            ? row("auto", [heading("Automatic", accounts.every((account) => !account.pinned) && "active", "moves on at a usage limit")])
+          claude.length > 1
+            ? row("auto", [heading("Automatic (Claude)", claude.every((account) => !account.pinned) && "active", "moves on at a usage limit")])
             : null,
         ])
       })

@@ -51,18 +51,24 @@ Each claude-agent account is listed with how much of its plan limits is used, th
 
 `5h` and `7d` are the session and weekly windows, and a model name marks that model's own weekly limit.
 
-In OpenCode Desktop the same numbers sit in a pill above the composer: per account a ring and a figure for the limit closest to running out, the chat's account first. They are green while there is room, amber from 75% and red from 90%. Clicking the pill lists every limit with its reset time, and clicking an account there switches to it. The app asks once to enable the plugin's desktop part.
+In OpenCode Desktop the same numbers sit in a pill above the composer: per account the provider's logo, its name, and a ring and a figure for the limit closest to running out, the chat's account first. They are green while there is room, amber from 75% and red from 90%. Clicking the pill lists every limit with its reset time, and clicking an account there switches to it. The app asks once to enable the plugin's desktop part.
 
 To get the numbers the plugin reads each folder's Claude Code login (the macOS Keychain, elsewhere `.credentials.json` in the folder) and asks `api.anthropic.com/api/oauth/usage` with it, at most once in five minutes per account, however many chats, windows and project folders show the numbers: the answer is kept on the server and they all read it from there. Anthropic refuses this endpoint with status 429 when an account is asked more often than about every two minutes, and Claude Code asks it for the same account too. After such a refusal the account is left alone for five minutes, or longer when Anthropic asks for more. The token goes nowhere else and is never stored or refreshed.
 
 Usage that cannot be loaded is said so, with the reason: a warning sign in the pill, a note in its menu and a line under the table. The usual reason is an idle account whose login token has expired, which Claude Code renews when the account is next used. Until then the last known numbers stay, marked with their age once they are over ten minutes old.
+
+### Codex
+
+ChatGPT sign-ins of OpenAI made with `/connect` (Sign in with ChatGPT) show their plan usage the same way, after the Claude accounts, in the pill, its menu and a second table in `/account_status`. A login is named after its email, and the one OpenCode uses for every chat is marked active; clicking another in the menu activates it.
+
+The numbers come from `chatgpt.com/backend-api/wham/usage`, the endpoint Codex itself asks, with the login OpenCode saved. The plugin never refreshes or stores that token: an expired one is left for OpenCode to renew. OpenAI API keys have no plan limits and are not shown.
 
 ## Limits
 
 - For saved credentials only HTTP 429 triggers a switch. A provider that signals its limit differently is not covered.
 - The 429 rotation does not apply to claude-agent: Claude Code makes those calls, so the plugin's HTTP hooks do not run.
 - With one credential per provider the plugin does nothing.
-- Usage is shown for Claude subscription logins only, and the endpoint behind it is not a documented API.
+- Usage is shown for Claude subscription logins and ChatGPT sign-ins only, and neither endpoint behind it is a documented API.
 - Which account a chat uses is read from OpenCode's own database, because no plugin API exposes it. If OpenCode changes how it records that, the chat's account is no longer marked and everything else keeps working.
 - Cooldowns live in memory and reset when the server restarts.
 
