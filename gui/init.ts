@@ -18,6 +18,10 @@ const level = (percent: number) => (percent >= 90 ? "danger" : percent >= 75 ? "
 const fullest = (account: Account) =>
   account.limits.reduce<Limit | undefined>((top, limit) => (top && top.percent >= limit.percent ? top : limit), undefined)
 
+// A used-up session or weekly window, which makes the server refuse switching to the account (its `fullLimit`).
+const full = (account: Account) =>
+  account.limits.find((limit) => (limit.label === "5h" || limit.label === "7d") && limit.percent >= 100)
+
 // The plugin's own `icons/claude.svg` and `icons/openai.svg`.
 const logo = (account: Account) => (account.provider === "openai" ? "openai" : "claude")
 
@@ -203,29 +207,41 @@ export default plugin.defineWindow((ctx) => {
         const claude = accounts.filter((account) => account.provider === "claude-agent")
         const openai = accounts.filter((account) => account.provider === "openai")
         const mine = chatAccount.get(chatKey(directory, sessionId))
-        const row = (account: Account) =>
-          ui.col(
+        const row = (account: Account) => {
+          const spent = full(account)
+          return ui.col(
             {
               key: account.id,
               w: "full",
               pad: 8,
               gap: 8,
               radius: 6,
-              hover: "surface-hover",
-              cursor: "pointer",
-              help: account.provider === "openai" ? "Click to use this login" : "Click to stay on this account",
-              onPress: () => void switchTo(account.id, directory, sessionId),
+              ...(spent
+                ? { opacity: 0.6, help: `Limit reached${spent.resetsAt ? `, ${resets(spent.resetsAt)}` : ""}` }
+                : {
+                    hover: "surface-hover",
+                    cursor: "pointer",
+                    help: account.provider === "openai" ? "Click to use this login" : "Click to stay on this account",
+                    onPress: () => void switchTo(account.id, directory, sessionId),
+                  }),
             },
             [
               heading(
                 account.name,
                 account.pinned ? "pinned" : account.id === mine ? "this chat" : account.active && "active",
-                account.usageURL ? "usage on chatgpt.com" : account.fetchedAt ? age(account.fetchedAt) : "no usage data",
+                spent
+                  ? "limit reached"
+                  : account.usageURL
+                    ? "usage on chatgpt.com"
+                    : account.fetchedAt
+                      ? age(account.fetchedAt)
+                      : "no usage data",
               ),
               account.error ? notice(`Not updated: ${account.error}`) : null,
               ...account.limits.map(meter),
             ],
           )
+        }
         // Its own row: a press inside the account's row would also switch to the account.
         const usageLink = (account: Account) =>
           account.usageURL

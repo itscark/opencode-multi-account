@@ -108,6 +108,11 @@ export const settle = (usage: Usage, now = Date.now()): Usage => ({
   limits: usage.limits.map((limit) => (limit.resetsAt && limit.resetsAt <= now ? { label: limit.label, percent: 0 } : limit)),
 })
 
+// The session or weekly window an account has used up, which makes switching to it break the chats that follow.
+// A model's own window ("7d Fable") is left out: the account still serves other models. The GUI applies the same rule.
+export const fullLimit = (usage: Usage | undefined) =>
+  usage && settle(usage).limits.find((limit) => (limit.label === "5h" || limit.label === "7d") && limit.percent >= 100)
+
 // The two largest units that are not zero: "4d 16h", "3h 32m", "53m".
 export const span = (ms: number) => {
   const minutes = Math.max(1, Math.round(ms / 60_000))

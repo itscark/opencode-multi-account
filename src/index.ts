@@ -4,7 +4,7 @@ import type { Model } from "@opencode/schema/model"
 import { existsSync } from "node:fs"
 import { chatAccount } from "./chat.js"
 import { CODEX_METHODS, emailName, fetchCodexUsage, SHARED_METHOD, USAGE_PAGE } from "./chatgpt.js"
-import { absolute, fetchUsage, login, Refusal, settle, span, type Usage } from "./usage.js"
+import { absolute, fetchUsage, fullLimit, login, Refusal, settle, span, type Usage } from "./usage.js"
 
 const DEFAULT_COOLDOWN_MS = 5 * 60_000
 // Anthropic refuses the usage endpoint (429) when an account is asked more often than about every two minutes, and
@@ -371,6 +371,14 @@ export default Plugin.define({
 
     type Choice = { label: string; names: string[]; apply: () => Promise<string> }
 
+    // Switching to an account with a used-up window would break the chats that run on it, so it is refused.
+    const unlessFull = async (id: string, action: () => Promise<string>) => {
+      const account = (await accounts()).find((candidate) => candidate.id === id)
+      const full = fullLimit(account?.usage)
+      if (!account || !full) return action()
+      return `${account.name} has reached its ${full.label} limit${full.resetsAt ? ` (resets in ${span(full.resetsAt - Date.now())})` : ""}, not switched.`
+    }
+
     const choices = async (): Promise<Choice[]> => {
       const current = await currentPin()
       const mark = (isCurrent: boolean) => (isCurrent ? " (current)" : "")
@@ -381,7 +389,7 @@ export default Plugin.define({
           list.push({
             label: `${CLAUDE_AGENT}: ${folderName(folder)}${mark(folder === current)}`,
             names: [folderName(folder), folder],
-            apply: () => pin(folder),
+            apply: () => unlessFull(folder, () => pin(folder)),
           })
         }
       }
@@ -390,11 +398,12 @@ export default Plugin.define({
         list.push({
           label: `${credential.integrationID}: ${credential.label}${mark(active?.type === "credential" && active.id === credential.id)}`,
           names: [credential.id, credential.label],
-          apply: async () => {
-            await ctx.credential.activate({ credentialID: credential.id })
-            coolingUntil.delete(credential.id)
-            return `Switched ${credential.integrationID} to ${credential.label}.`
-          },
+          apply: () =>
+            unlessFull(credential.id, async () => {
+              await ctx.credential.activate({ credentialID: credential.id })
+              coolingUntil.delete(credential.id)
+              return `Switched ${credential.integrationID} to ${credential.label}.`
+            }),
         })
       }
       return list

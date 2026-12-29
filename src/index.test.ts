@@ -951,3 +951,44 @@ test("a login connected or renamed while the plugin runs shows up on the next re
   late.connection.label = "Late"
   assert.deepEqual(await shown(), [["early", 3], ["Late", 2]])
 })
+
+// Usage as the plugin stored it a moment ago, so it is not asked again.
+const stored = (...limits: { label: string; percent: number; resetsAt?: number }[]) => ({ fetchedAt: Date.now(), limits })
+
+test("a Claude account at its 7d limit cannot be pinned", async () => {
+  const [full, free] = [login("spent"), login("spare")]
+  const store = new Map<string, unknown>([[`usage:${full}`, stored({ label: "5h", percent: 20 }, { label: "7d", percent: 100, resetsAt: Date.now() + 14 * HOUR })]])
+  const { ctx, rpc, configDirAfterTransform } = fakeContext([], "", [full, free], store)
+  await plugin.setup(ctx)
+
+  assert.deepEqual(await rpc.switch({ account: full }), { message: "spent has reached its 7d limit (resets in 14h), not switched." })
+  assert.deepEqual(configDirAfterTransform(), [full, free])
+})
+
+test("an OpenAI login at its 5h limit cannot be activated", async () => {
+  const store = new Map<string, unknown>([["usage:cred_b", stored({ label: "5h", percent: 100, resetsAt: Date.now() + HOUR })]])
+  const { ctx, rpc, activated } = fakeContext([], "", [], store, [chatgpt("cred_a"), chatgpt("cred_b")])
+  await plugin.setup(ctx)
+
+  assert.deepEqual(await rpc.switch({ account: "cred_b" }), { message: "CRED_B has reached its 5h limit (resets in 1h), not switched." })
+  assert.deepEqual(activated, [])
+})
+
+test("a full model-only limit does not block switching", async () => {
+  const [busy, other] = [login("fabled"), login("plain")]
+  const store = new Map<string, unknown>([[`usage:${busy}`, stored({ label: "7d", percent: 40 }, { label: "7d Fable", percent: 100 })]])
+  const { ctx, rpc, configDirAfterTransform } = fakeContext([], "", [busy, other], store)
+  await plugin.setup(ctx)
+
+  assert.deepEqual(await rpc.switch({ account: busy }), { message: "claude-agent pinned to fabled." })
+  assert.deepEqual(configDirAfterTransform(), [busy])
+})
+
+test("a limit past its reset no longer blocks switching", async () => {
+  const [rested, other] = [login("rested"), login("fresh2")]
+  const store = new Map<string, unknown>([[`usage:${rested}`, stored({ label: "5h", percent: 100, resetsAt: Date.now() - MINUTE })]])
+  const { ctx, rpc } = fakeContext([], "", [rested, other], store)
+  await plugin.setup(ctx)
+
+  assert.deepEqual(await rpc.switch({ account: rested }), { message: "claude-agent pinned to rested." })
+})
