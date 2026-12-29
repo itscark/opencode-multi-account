@@ -22,6 +22,8 @@ The cooldown is read from the plugin option `cooldownMs` (milliseconds). Passing
 - `account_status`: credentials per provider, which one is active, which are cooling down
 - `account_switch`: activate a credential by id or label
 
+Both exist as tools for the model and as slash commands (`/account_status`, `/account_switch <id or label>`).
+
 ## Limits
 
 - Only HTTP 429 triggers a switch. A provider that signals its limit differently is not covered.

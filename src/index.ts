@@ -44,31 +44,47 @@ export default Plugin.define({
       }
     })
 
+    const status = async () => {
+      const { data: integrations } = await ctx.integration.list()
+      const lines: string[] = []
+      for (const integration of integrations) {
+        const credentials = integration.connections.flatMap((c) => (c.type === "credential" ? [c] : []))
+        if (credentials.length === 0) continue
+        const active = await ctx.integration.connection.active(integration.id)
+        lines.push(`${integration.id}:`)
+        for (const credential of credentials) {
+          const marks = [
+            active?.type === "credential" && active.id === credential.id ? "active" : undefined,
+            isCooling(credential.id)
+              ? `rate-limited, ${Math.ceil(((coolingUntil.get(credential.id) ?? 0) - Date.now()) / 1000)}s left`
+              : undefined,
+          ].filter(Boolean)
+          lines.push(`  ${credential.id}  ${credential.label}${marks.length ? `  [${marks.join(", ")}]` : ""}`)
+        }
+      }
+      return lines.length ? lines.join("\n") : "No saved credentials."
+    }
+
+    const switchTo = async (wanted: string) => {
+      const { data: integrations } = await ctx.integration.list()
+      for (const integration of integrations) {
+        for (const connection of integration.connections) {
+          if (connection.type !== "credential") continue
+          if (connection.id !== wanted && connection.label !== wanted) continue
+          await ctx.credential.activate({ credentialID: connection.id })
+          coolingUntil.delete(connection.id)
+          return `Switched ${integration.id} to ${connection.label}.`
+        }
+      }
+      return `No credential with id or label "${wanted}".`
+    }
+
     await ctx.tool.transform((editor) => {
       editor.add({
         name: "account_status",
         description: "Show every saved credential per provider, which one is active, and which are cooling down after a rate limit.",
         input: { type: "object", properties: {}, additionalProperties: false },
-        execute: async () => {
-          const { data: integrations } = await ctx.integration.list()
-          const lines: string[] = []
-          for (const integration of integrations) {
-            const credentials = integration.connections.flatMap((c) => (c.type === "credential" ? [c] : []))
-            if (credentials.length === 0) continue
-            const active = await ctx.integration.connection.active(integration.id)
-            lines.push(`${integration.id}:`)
-            for (const credential of credentials) {
-              const marks = [
-                active?.type === "credential" && active.id === credential.id ? "active" : undefined,
-                isCooling(credential.id)
-                  ? `rate-limited, ${Math.ceil(((coolingUntil.get(credential.id) ?? 0) - Date.now()) / 1000)}s left`
-                  : undefined,
-              ].filter(Boolean)
-              lines.push(`  ${credential.id}  ${credential.label}${marks.length ? `  [${marks.join(", ")}]` : ""}`)
-            }
-          }
-          return { content: lines.length ? lines.join("\n") : "No saved credentials." }
-        },
+        execute: async () => ({ content: await status() }),
       })
 
       editor.add({
@@ -80,19 +96,24 @@ export default Plugin.define({
           required: ["credential"],
           additionalProperties: false,
         },
-        execute: async (input) => {
-          const wanted = (input as { credential: string }).credential
-          const { data: integrations } = await ctx.integration.list()
-          for (const integration of integrations) {
-            for (const connection of integration.connections) {
-              if (connection.type !== "credential") continue
-              if (connection.id !== wanted && connection.label !== wanted) continue
-              await ctx.credential.activate({ credentialID: connection.id })
-              coolingUntil.delete(connection.id)
-              return { content: `Switched ${integration.id} to ${connection.label}.` }
-            }
-          }
-          return { content: `No credential with id or label "${wanted}".` }
+        execute: async (input) => ({ content: await switchTo((input as { credential: string }).credential) }),
+      })
+    })
+
+    await ctx.command.transform((editor) => {
+      editor.add({
+        name: "account_status",
+        description: "Show saved credentials and which one is active",
+        execute: async ({ sessionID }) => {
+          await ctx.session.synthetic({ sessionID, text: await status() })
+        },
+      })
+      editor.add({
+        name: "account_switch",
+        description: "Activate a saved credential: /account_switch <id or label>",
+        execute: async ({ sessionID, prompt }) => {
+          const wanted = prompt.text.trim()
+          await ctx.session.synthetic({ sessionID, text: wanted ? await switchTo(wanted) : "Usage: /account_switch <id or label>" })
         },
       })
     })
