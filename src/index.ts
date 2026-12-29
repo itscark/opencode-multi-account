@@ -133,21 +133,23 @@ export default Plugin.define({
     type Choice = { label: string; names: string[]; apply: () => Promise<string> }
 
     const choices = async (): Promise<Choice[]> => {
-      await currentPin()
+      const current = await currentPin()
+      const mark = (isCurrent: boolean) => (isCurrent ? " (current)" : "")
       const list: Choice[] = []
       if (folders.length > 0) {
-        list.push({ label: `${CLAUDE_AGENT}: automatic (rotate on limit)`, names: ["auto", "automatic"], apply: () => pin() })
+        list.push({ label: `${CLAUDE_AGENT}: automatic (rotate on limit)${mark(!current)}`, names: ["auto", "automatic"], apply: () => pin() })
         for (const folder of folders) {
           list.push({
-            label: `${CLAUDE_AGENT}: ${folderName(folder)}`,
+            label: `${CLAUDE_AGENT}: ${folderName(folder)}${mark(folder === current)}`,
             names: [folderName(folder), folder],
             apply: () => pin(folder),
           })
         }
       }
       for (const credential of await listCredentials()) {
+        const active = await ctx.integration.connection.active(credential.integrationID)
         list.push({
-          label: `${credential.integrationID}: ${credential.label}`,
+          label: `${credential.integrationID}: ${credential.label}${mark(active?.type === "credential" && active.id === credential.id)}`,
           names: [credential.id, credential.label],
           apply: async () => {
             await ctx.credential.activate({ credentialID: credential.id })

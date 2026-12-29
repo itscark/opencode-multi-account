@@ -166,7 +166,7 @@ test("account_status marks active and cooling credentials; account_switch activa
 test("account_switch tool lists the available accounts when nothing matches", async () => {
   const { ctx, tools } = fakeContext(["a", "b"], "a")
   await plugin.setup(ctx)
-  assert.match((await tools.get("account_switch")!({ account: "zzz" })).content, /Available: anthropic: A, anthropic: B/)
+  assert.match((await tools.get("account_switch")!({ account: "zzz" })).content, /Available: anthropic: A \(current\), anthropic: B/)
 })
 
 test("/account_status relays the status", async () => {
@@ -190,7 +190,7 @@ test("/account_switch without argument asks which account and activates the answ
   answerWith("1")
   await commands.get("account_switch")!({ sessionID: "s1", prompt: { text: "" } })
   assert.equal(forms.length, 1)
-  assert.deepEqual(forms[0].fields[0].options.map((o: any) => o.label), ["anthropic: A", "anthropic: B"])
+  assert.deepEqual(forms[0].fields[0].options.map((o: any) => o.label), ["anthropic: A (current)", "anthropic: B"])
   assert.deepEqual(activated, ["b"])
   assert.match(synthetic[0], /Switched anthropic to B/)
 })
@@ -246,4 +246,17 @@ test("a stored pin is applied on load and ignored once its folder is gone from t
   stale.store.set("pin", PRIVATE)
   await plugin.setup(stale.ctx)
   assert.deepEqual(stale.configDirAfterTransform(), [WORK])
+})
+
+test("the selection form marks the current claude-agent choice", async () => {
+  const { ctx, commands, forms, answerWith } = fakeContext([], "", [PRIVATE, WORK])
+  await plugin.setup(ctx)
+  await commands.get("account_switch")!({ sessionID: "s1", prompt: { text: "work" } })
+  answerWith("0")
+  await commands.get("account_switch")!({ sessionID: "s1", prompt: { text: "" } })
+  assert.deepEqual(forms[0].fields[0].options.map((o: any) => o.label), [
+    "claude-agent: automatic (rotate on limit)",
+    "claude-agent: private",
+    "claude-agent: work (current)",
+  ])
 })
