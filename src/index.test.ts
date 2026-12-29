@@ -140,7 +140,10 @@ function fakeContext(
 ) {
   let active = activeID
   let activeOpenAI = openai[0]?.connection.id
-  const openaiConnections = openai.map((login) => login.connection)
+  // Read on every call, so a test can connect a login after setup.
+  const openaiConnections = () => openai.map((login) => login.connection)
+  // The openai logins resolved, in order: resolving can make OpenCode renew a token.
+  const resolved: string[] = []
   const hooks = new Map<string, Handler>()
   const tools = new Map<string, (input: unknown) => Promise<{ content: string }>>()
   const activated: string[] = []
@@ -191,10 +194,10 @@ function fakeContext(
     integration: {
       get: async ({ integrationID }: { integrationID: string }) =>
         integrationID === "openai"
-          ? { data: { id: "openai", connections: openaiConnections } }
+          ? { data: { id: "openai", connections: openaiConnections() } }
           : { data: { id: "anthropic", connections } },
       list: async () => ({
-        data: [{ id: "anthropic", connections }, ...(openai.length ? [{ id: "openai", connections: openaiConnections }] : [])],
+        data: [{ id: "anthropic", connections }, ...(openai.length ? [{ id: "openai", connections: openaiConnections() }] : [])],
       }),
       connection: {
         active: async (integrationID: string) =>
@@ -202,6 +205,7 @@ function fakeContext(
             ? activeOpenAI && { type: "credential", id: activeOpenAI }
             : { type: "credential", id: active },
         resolve: async (connection: { id: string }) => {
+          resolved.push(connection.id)
           const login = openai.find((candidate) => candidate.connection.id === connection.id)
           if (!login || login.unreadable) throw new Error("credential store unavailable")
           return login.value
@@ -211,7 +215,7 @@ function fakeContext(
     credential: {
       activate: async ({ credentialID }: { credentialID: string }) => {
         activated.push(credentialID)
-        if (openaiConnections.some((connection) => connection.id === credentialID)) activeOpenAI = credentialID
+        if (openaiConnections().some((connection) => connection.id === credentialID)) activeOpenAI = credentialID
         else active = credentialID
       },
     },
@@ -250,6 +254,7 @@ function fakeContext(
   }
   return {
     ctx,
+    resolved,
     hooks,
     providerAfterTransform,
     tools,
@@ -807,7 +812,7 @@ test("a ChatGPT refusal says why and is not asked again within five minutes", as
   assert.equal(codexRequests.length, 1)
 })
 
-test("a login that cannot be read is left out without hiding the others", async () => {
+test("a login that cannot be read is listed with a reason without hiding the others", async () => {
   const openai = [
     chatgpt("cred_u", { unreadable: true }),
     chatgpt("cred_1", { email: "marc@a.com", label: "OpenAI" }),
@@ -817,8 +822,9 @@ test("a login that cannot be read is left out without hiding the others", async 
   await plugin.setup(ctx)
 
   const { accounts } = await rpc.usage({})
-  assert.deepEqual(accounts.map((account: any) => account.id), ["~/.claude-solo", "cred_1", "cred_2"])
-  assert.deepEqual(accounts.map((account: any) => account.name), ["solo", "marc", "marc"])
+  assert.deepEqual(accounts.map((account: any) => account.id), ["~/.claude-solo", "cred_u", "cred_1", "cred_2"])
+  assert.deepEqual(accounts.map((account: any) => account.name), ["solo", "CRED_U", "marc", "marc"])
+  assert.equal(accounts[1].error, "the login could not be read, connect it again with /connect")
 })
 
 test("account_status adds a usage table under openai", async () => {
@@ -882,4 +888,66 @@ test("the usage RPC sends no field without a value, as OpenCode refuses those ag
   for (const account of (await rpc.usage({})).accounts) {
     for (const [key, value] of Object.entries(account)) assert.notEqual(value, undefined, `${account.id}.${key}`)
   }
+})
+
+test("a known Codex login is read again only when its usage is due", async (t) => {
+  const { ctx, rpc, resolved } = fakeContext([], "", [], new Map(), [chatgpt("cred_a")])
+  await plugin.setup(ctx)
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+
+  await rpc.usage({})
+  await rpc.usage({})
+  t.mock.timers.tick(4 * MINUTE)
+  await rpc.usage({})
+  assert.deepEqual(resolved, ["cred_a"])
+
+  t.mock.timers.tick(2 * MINUTE)
+  await rpc.usage({})
+  assert.deepEqual(resolved, ["cred_a", "cred_a"])
+})
+
+test("a Sign in with ChatGPT login is read once", async () => {
+  const { ctx, rpc, resolved } = fakeContext([], "", [], new Map(), [shared("cred_s")])
+  await plugin.setup(ctx)
+
+  await rpc.usage({})
+  await rpc.usage({})
+  assert.deepEqual(resolved, ["cred_s"])
+})
+
+test("a login OpenAI refused stays listed and says to connect it again", async () => {
+  const refused = chatgpt("cred_r", { expires: 0, metadata: { accountID: "acc-cred_r", rejected: true } })
+  refused.value.access = ""
+  const { ctx, rpc } = fakeContext([], "", [], new Map(), [refused])
+  await plugin.setup(ctx)
+  codexRequests.length = 0
+
+  const { accounts } = await rpc.usage({})
+  assert.deepEqual(accounts.map((account: any) => [account.id, account.error]), [["cred_r", "OpenAI refused the login, connect it again with /connect"]])
+  assert.equal(codexRequests.length, 0)
+})
+
+test("Claude usage still shows when the openai logins cannot be listed", async () => {
+  const { ctx, rpc } = fakeContext([], "", [login("steady")], new Map(), [chatgpt("cred_a")])
+  ctx.integration.list = async () => {
+    throw new Error("integrations unavailable")
+  }
+  await plugin.setup(ctx)
+
+  assert.deepEqual((await rpc.usage({})).accounts.map((account: any) => account.name), ["steady"])
+})
+
+test("a login connected or renamed while the plugin runs shows up on the next refresh", async () => {
+  const openai: OpenAILogin[] = []
+  const { ctx, rpc } = fakeContext([], "", [login("early")], new Map(), openai)
+  await plugin.setup(ctx)
+  const shown = async () => (await rpc.usage({})).accounts.map((account: any) => [account.name, account.limits.length])
+  assert.deepEqual(await shown(), [["early", 3]])
+
+  const late = chatgpt("cred_late", { email: "late@example.com", label: "OpenAI" })
+  openai.push(late)
+  assert.deepEqual(await shown(), [["early", 3], ["late", 2]])
+
+  late.connection.label = "Late"
+  assert.deepEqual(await shown(), [["early", 3], ["Late", 2]])
 })

@@ -61,7 +61,7 @@ Usage that cannot be loaded is said so, with the reason: a warning sign in the p
 
 ChatGPT logins of OpenAI made with `/connect` show up after the Claude accounts, in the pill, its menu and a second table in `/account_status`. A login keeps the name you gave it in OpenCode, else it is named after its email, and the one OpenCode uses for every chat is marked active; clicking another in the menu activates it.
 
-- **Codex browser** and **Codex device code** logins show their plan usage like the Claude accounts. The numbers come from `chatgpt.com/backend-api/wham/usage`, the endpoint Codex itself asks, with the login OpenCode saved. The plugin never refreshes or stores that token: an expired one is left for OpenCode to renew.
+- **Codex browser** and **Codex device code** logins show their plan usage like the Claude accounts. The numbers come from `chatgpt.com/backend-api/wham/usage`, the endpoint Codex itself asks, with the login OpenCode saved. The plugin never stores that token or renews it itself, but reading a login can make OpenCode renew a token that is about to expire, so a login is read only when its usage is due, at most once in five minutes. A login OpenAI refused, or one that cannot be read, stays listed and says to connect it again.
 - **Sign in with ChatGPT** logins show no numbers: their token is only for `api.openai.com/v1/responses`, and OpenAI offers no usage API for them. The menu links to `chatgpt.com/settings/usage` instead, and the plugin sends no request with that token.
 
 OpenAI API keys have no plan limits and are not shown.

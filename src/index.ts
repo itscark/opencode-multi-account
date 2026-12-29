@@ -3,7 +3,7 @@ import { Rpc } from "@opencode/plugin/rpc"
 import type { Model } from "@opencode/schema/model"
 import { existsSync } from "node:fs"
 import { chatAccount } from "./chat.js"
-import { CODEX_METHODS, codexName, fetchCodexUsage, SHARED_METHOD, USAGE_PAGE } from "./codex.js"
+import { CODEX_METHODS, emailName, fetchCodexUsage, SHARED_METHOD, USAGE_PAGE } from "./codex.js"
 import { absolute, fetchUsage, login, Refusal, settle, span, type Usage } from "./usage.js"
 
 const DEFAULT_COOLDOWN_MS = 5 * 60_000
@@ -237,33 +237,50 @@ export default Plugin.define({
       return used === undefined ? undefined : (folders.find((folder) => absolute(folder) === used) ?? folders[0])
     }
 
-    // ChatGPT sign-ins of the openai integration, the active one first. A login that cannot be read is left out.
+    const UNREADABLE = "the login could not be read, connect it again with /connect"
+    // Method and email name of each openai login as last read. Reading a login can make OpenCode renew its token, so a
+    // known one is read again only when its usage is due.
+    const known = new Map<string, { methodID: string; email?: string }>()
+    const read = async (connection: Extract<Parameters<typeof ctx.integration.connection.resolve>[0], { type: "credential" }>) => {
+      const value = await ctx.integration.connection.resolve(connection).catch(() => undefined)
+      if (value?.type !== "oauth") return undefined
+      known.set(connection.id, { methodID: value.methodID, email: emailName(value) })
+      return value
+    }
+
+    // ChatGPT sign-ins of the openai integration, the active one first.
     const codexAccounts = async (integrations: Awaited<ReturnType<typeof ctx.integration.list>>["data"]) => {
       const connections = integrations.find((integration) => integration.id === OPENAI)?.connections ?? []
       const active = await ctx.integration.connection.active(OPENAI).catch(() => undefined)
-      const logins = await Promise.all(
+      const list = await Promise.all(
         connections.map(async (connection) => {
           if (connection.type !== "credential" || connection.method !== "oauth") return []
-          const value = await ctx.integration.connection.resolve(connection).catch(() => undefined)
-          if (value?.type !== "oauth" || !(CODEX_METHODS.has(value.methodID) || value.methodID === SHARED_METHOD)) return []
-          return [{ connection, value }]
+          // shortcut: a login that was never readable is tried again on every refresh; back it off if that ever shows up.
+          const fresh = known.has(connection.id) ? undefined : await read(connection)
+          const login = known.get(connection.id)
+          if (login && !CODEX_METHODS.has(login.methodID) && login.methodID !== SHARED_METHOD) return []
+          const account = {
+            id: connection.id as string,
+            provider: OPENAI,
+            // OpenCode labels every new openai login "OpenAI": a label the user gave it wins over the email.
+            name: connection.label !== "OpenAI" ? connection.label : (login?.email ?? connection.label),
+            pinned: false,
+            chat: false,
+            active: active?.type === "credential" && active.id === connection.id,
+          }
+          if (!login) return [{ ...account, usage: undefined, error: UNREADABLE }]
+          // A key without a value fails the RPC's output schema, so `usageURL` is left out rather than undefined.
+          if (login.methodID === SHARED_METHOD) return [{ ...account, usage: undefined, error: undefined, usageURL: USAGE_PAGE }]
+          const usage = await usageOf(connection.id, async () => {
+            const value = fresh ?? (await read(connection))
+            if (!value) throw new Error(UNREADABLE)
+            if (value.metadata?.rejected === true) throw new Refusal("OpenAI refused the login, connect it again with /connect")
+            return fetchCodexUsage(connection.id, value)
+          })
+          return [{ ...account, ...usage }]
         }),
       )
-      const list = await Promise.all(
-        logins.flat().map(async ({ connection, value }) => ({
-          id: connection.id as string,
-          provider: OPENAI,
-          name: codexName(value, connection.label),
-          pinned: false,
-          chat: false,
-          active: active?.type === "credential" && active.id === connection.id,
-          // A key without a value fails the RPC's output schema, so `usageURL` is left out rather than undefined.
-          ...(value.methodID === SHARED_METHOD
-            ? { usage: undefined, error: undefined, usageURL: USAGE_PAGE }
-            : await usageOf(connection.id, () => fetchCodexUsage(connection.id, value))),
-        })),
-      )
-      return list.sort((a, b) => Number(b.active) - Number(a.active))
+      return list.flat().sort((a, b) => Number(b.active) - Number(a.active))
     }
 
     // claude-agent accounts, then openai ones. `chat` marks the claude-agent account the given chat uses, or a new chat
@@ -282,7 +299,9 @@ export default Plugin.define({
           ...(await usageOf(folder, () => fetchUsage(folder))),
         })),
       )
-      return [...claude, ...(await codexAccounts((await ctx.integration.list()).data))]
+      // The Claude figures do not depend on the openai logins, so a failure there leaves them standing.
+      const integrations = await ctx.integration.list().catch(() => ({ data: [] }))
+      return [...claude, ...(await codexAccounts(integrations.data))]
     }
 
     type Account = Awaited<ReturnType<typeof accounts>>[number]

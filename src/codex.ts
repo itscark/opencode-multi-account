@@ -16,11 +16,8 @@ export const windowLabel = (seconds: number) => {
   return hours < 24 ? `${hours}h` : `${Math.round(hours / 24)}d`
 }
 
-// A label the user gave the login in OpenCode, else "marc" for marc@example.com in its metadata ("Sign in with
-// ChatGPT") or its access token (Codex), else the label.
-export const codexName = (login: ChatGPTLogin, label: string) => {
-  // OpenCode labels every new openai login "OpenAI".
-  if (label !== "OpenAI") return label
+// "marc" for marc@example.com in the login's metadata ("Sign in with ChatGPT") or its access token (Codex).
+export const emailName = (login: ChatGPTLogin) => {
   let email = login.metadata?.email
   if (typeof email !== "string") {
     try {
@@ -28,7 +25,7 @@ export const codexName = (login: ChatGPTLogin, label: string) => {
       email = claims["https://api.openai.com/profile"]?.email ?? claims.email
     } catch {}
   }
-  return typeof email === "string" && email.includes("@") ? email.split("@")[0] : label
+  return typeof email === "string" && email.includes("@") ? email.split("@")[0] : undefined
 }
 
 const limit = (window: Window): Limit[] => {
