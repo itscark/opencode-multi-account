@@ -4,7 +4,7 @@ import ui from "@opencode/ui"
 type Limit = { label: string; percent: number; resetsAt?: number }
 // `chat` marks the account the chat asked for uses. `error` says why the limits are not current; they are then the
 // last ones known, or none.
-type Account = { folder: string; name: string; pinned: boolean; chat: boolean; fetchedAt?: number; error?: string; limits: Limit[] }
+type Account = { id: string; provider: string; active: boolean; name: string; pinned: boolean; chat: boolean; fetchedAt?: number; error?: string; limits: Limit[] }
 
 const RPC = "multi-account"
 const MINUTE = 60_000
@@ -49,7 +49,7 @@ export default plugin.defineWindow((ctx) => {
       const accounts = res.json.output.accounts
       usage.set(directory, accounts)
       const mine = accounts.filter((account) => account.chat)[0]
-      if (mine) chatAccount.set(chat, mine.folder)
+      if (mine) chatAccount.set(chat, mine.id)
       else chatAccount.delete(chat)
       unanswered.delete(directory)
     } else if (res.json?.type !== "rpc.unavailable") {
@@ -122,7 +122,7 @@ export default plugin.defineWindow((ctx) => {
     const top = fullest(account)
     const color = top && !account.error ? (`status-${level(top.percent)}` as const) : "text-weaker"
     const help = account.error ? `Not updated: ${account.error}` : mine ? "This chat uses this account" : undefined
-    return ui.row({ key: account.folder, gap: 6, align: "center", help }, [
+    return ui.row({ key: account.id, gap: 6, align: "center", help }, [
       account.error ? warning() : top ? ui.progressCircle({ percentage: top.percent, progress: color }) : null,
       ui.text(account.name, { size: 13, color: mine ? "text-strong" : "text-weak" }),
       top ? ui.text(top.label, { size: 13, color: "text-weaker" }) : null,
@@ -142,7 +142,7 @@ export default plugin.defineWindow((ctx) => {
       const problem = unanswered.get(directory)
       if (accounts.length === 0 && !problem) return null
       // Until the chat's own account is known, a pinned one is it.
-      const mine = chatAccount.get(chatKey(directory, sessionId)) ?? accounts.filter((account) => account.pinned)[0]?.folder
+      const mine = chatAccount.get(chatKey(directory, sessionId)) ?? accounts.filter((account) => account.pinned)[0]?.id
       const key = `usage-${sessionId ?? "draft"}`
       return ui.row({ w: "full" }, [
         ui.row(
@@ -162,8 +162,8 @@ export default plugin.defineWindow((ctx) => {
             onPress: () => Popover.Toggle({ id: "usage", anchorKey: key, side: "top", gap: 6, data: { directory, sessionId } }),
           },
           [
-            ...accounts.filter((account) => account.folder === mine).map((account) => chip(account, true)),
-            ...accounts.filter((account) => account.folder !== mine).map((account) => chip(account, false)),
+            ...accounts.filter((account) => account.id === mine).map((account) => chip(account, true)),
+            ...accounts.filter((account) => account.id !== mine).map((account) => chip(account, false)),
             problem
               ? ui.row({ key: "problem", gap: 6, align: "center" }, [
                   warning(),
@@ -204,10 +204,10 @@ export default plugin.defineWindow((ctx) => {
         return ui.col({ w: 320, pad: 4, gap: 2, radius: 10, fill: "surface-1", shadow: "floating" }, [
           problem ? ui.row({ w: "full", pad: 8 }, [notice(`Usage could not be loaded: ${problem}`)]) : null,
           ...accounts.map((account) =>
-            row(account.folder, [
+            row(account.id, [
               heading(
                 account.name,
-                account.pinned ? "pinned" : account.folder === mine && "this chat",
+                account.pinned ? "pinned" : account.id === mine && "this chat",
                 account.fetchedAt ? age(account.fetchedAt) : "no usage data",
               ),
               account.error ? notice(`Not updated: ${account.error}`) : null,

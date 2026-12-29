@@ -76,19 +76,71 @@ const limit = (group: string, percent: number, resetsIn: number, model?: string)
   resets_at: new Date(Date.now() + resetsIn).toISOString(),
   scope: model ? { model: { display_name: model } } : null,
 })
-globalThis.fetch = (async (url: string) => {
+// ChatGPT's usage answer for Codex logins, and the requests it got.
+const codexRequests: { url: string; headers: Headers }[] = []
+const codexWindow = (percent: number, seconds: number, resetsIn: number) => ({
+  used_percent: percent,
+  limit_window_seconds: seconds,
+  reset_at: Math.floor((Date.now() + resetsIn) / 1000),
+})
+const plusPlan = () => ({ rate_limit: { primary_window: codexWindow(12, 18000, HOUR), secondary_window: codexWindow(31, 604800, 74 * HOUR) } })
+let codexStatus = 200
+let codexBody: (() => unknown) | undefined
+// Makes ChatGPT answer differently for the rest of a test.
+const answerCodex = (t: TestContext, status: number, body?: () => unknown) => {
+  codexStatus = status
+  codexBody = body
+  t.after(() => {
+    codexStatus = 200
+    codexBody = undefined
+  })
+}
+globalThis.fetch = (async (url: string, init?: RequestInit) => {
+  if (String(url).includes("chatgpt.com")) {
+    codexRequests.push({ url: String(url), headers: new Headers(init?.headers) })
+    return new Response(JSON.stringify((codexBody ?? plusPlan)()), { status: codexStatus })
+  }
   usageRequests.push(url)
   const limits = [limit("session", 44, 53 * MINUTE), limit("weekly", 51, 112 * HOUR), limit("weekly", 4, 112 * HOUR, "Opus")]
   return new Response(JSON.stringify({ limits }), { status: usageStatus, headers: usageHeaders })
 }) as typeof fetch
+
+const jwt = (payload: object) => `h.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.s`
+
+// A saved credential of the openai integration and what OpenCode resolves it to.
+type OpenAILogin = {
+  connection: { type: "credential"; id: string; label: string; method: string }
+  value: any
+  unreadable?: boolean
+}
+
+// A ChatGPT sign-in as OpenCode saves it.
+const chatgpt = (
+  id: string,
+  options: { email?: string; expires?: number; method?: string; unreadable?: boolean } = {},
+): OpenAILogin => ({
+  connection: { type: "credential", id, label: id.toUpperCase(), method: "oauth" },
+  value: {
+    type: "oauth",
+    methodID: options.method ?? "chatgpt-browser",
+    access: jwt({ "https://api.openai.com/profile": { email: options.email } }),
+    refresh: "r",
+    expires: options.expires ?? Date.now() + HOUR,
+    metadata: { accountID: `acc-${id}` },
+  },
+  unreadable: options.unreadable,
+})
 
 function fakeContext(
   credentialIDs: string[],
   activeID: string,
   folders: string[] = [],
   store = new Map<string, unknown>(),
+  openai: OpenAILogin[] = [],
 ) {
   let active = activeID
+  let activeOpenAI = openai[0]?.connection.id
+  const openaiConnections = openai.map((login) => login.connection)
   const hooks = new Map<string, Handler>()
   const tools = new Map<string, (input: unknown) => Promise<{ content: string }>>()
   const activated: string[] = []
@@ -137,14 +189,30 @@ function fakeContext(
         cb({ add: (command: any) => void commands.set(command.name, command.execute) }),
     },
     integration: {
-      get: async () => ({ data: { id: "anthropic", connections } }),
-      list: async () => ({ data: [{ id: "anthropic", connections }] }),
-      connection: { active: async () => ({ type: "credential", id: active }) },
+      get: async ({ integrationID }: { integrationID: string }) =>
+        integrationID === "openai"
+          ? { data: { id: "openai", connections: openaiConnections } }
+          : { data: { id: "anthropic", connections } },
+      list: async () => ({
+        data: [{ id: "anthropic", connections }, ...(openai.length ? [{ id: "openai", connections: openaiConnections }] : [])],
+      }),
+      connection: {
+        active: async (integrationID: string) =>
+          integrationID === "openai"
+            ? activeOpenAI && { type: "credential", id: activeOpenAI }
+            : { type: "credential", id: active },
+        resolve: async (connection: { id: string }) => {
+          const login = openai.find((candidate) => candidate.connection.id === connection.id)
+          if (!login || login.unreadable) throw new Error("credential store unavailable")
+          return login.value
+        },
+      },
     },
     credential: {
       activate: async ({ credentialID }: { credentialID: string }) => {
         activated.push(credentialID)
-        active = credentialID
+        if (openaiConnections.some((connection) => connection.id === credentialID)) activeOpenAI = credentialID
+        else active = credentialID
       },
     },
     tool: {
@@ -663,4 +731,113 @@ test("a folder that is signed in after the fact shows its usage a minute later",
   login("latecomer")
   t.mock.timers.tick(MINUTE)
   assert.deepEqual((await rpc.usage({})).accounts[0].limits.map((limit: any) => limit.percent), [44, 51, 4])
+})
+
+// [provider, id, name, active, limits] of each account the usage RPC lists.
+const listed = async (rpc: Record<string, (input: any) => Promise<any>>) =>
+  (await rpc.usage({})).accounts.map((account: any) => [
+    account.provider,
+    account.id,
+    account.name,
+    account.active,
+    account.limits.map((limit: any) => `${limit.label} ${limit.percent}`),
+  ])
+
+test("a ChatGPT sign-in is listed after the Claude accounts with its plan usage", async () => {
+  const { ctx, rpc } = fakeContext([], "", [login("work")], new Map(), [chatgpt("cred_a", { email: "marc@example.com" })])
+  await plugin.setup(ctx)
+
+  assert.deepEqual(await listed(rpc), [
+    ["claude-agent", "~/.claude-work", "work", false, ["5h 44", "7d 51", "7d Opus 4"]],
+    ["openai", "cred_a", "marc", true, ["5h 12", "7d 31"]],
+  ])
+})
+
+test("the usage request carries the login's token and ChatGPT account id", async () => {
+  const account = chatgpt("cred_a")
+  const { ctx, rpc } = fakeContext([], "", [], new Map(), [account])
+  await plugin.setup(ctx)
+  codexRequests.length = 0
+
+  await rpc.usage({})
+  assert.equal(codexRequests.length, 1)
+  assert.equal(codexRequests[0].url, "https://chatgpt.com/backend-api/wham/usage")
+  assert.equal(codexRequests[0].headers.get("authorization"), `Bearer ${account.value.access}`)
+  assert.equal(codexRequests[0].headers.get("chatgpt-account-id"), "acc-cred_a")
+})
+
+test("an API key and other OAuth logins of openai get no usage; an expired ChatGPT login is not used", async () => {
+  const key: OpenAILogin = {
+    connection: { type: "credential", id: "cred_k", label: "KEY", method: "key" },
+    value: { type: "key", key: "sk" },
+  }
+  const openai = [key, chatgpt("cred_o", { method: "other" }), chatgpt("cred_x", { expires: Date.now() - 1 })]
+  const { ctx, rpc } = fakeContext([], "", [], new Map(), openai)
+  await plugin.setup(ctx)
+  codexRequests.length = 0
+
+  const { accounts } = await rpc.usage({})
+  assert.deepEqual(
+    accounts.map((account: any) => [account.id, account.error, account.limits]),
+    [["cred_x", "login token expired, OpenCode renews it when the account is next used", []]],
+  )
+  assert.equal(codexRequests.length, 0)
+})
+
+test("Codex windows are labelled by their length; a missing window is left out and figures over 100 are capped", async (t) => {
+  answerCodex(t, 200, () => ({ rate_limit: { primary_window: codexWindow(140, 604800, 50 * HOUR), secondary_window: null } }))
+  const { ctx, rpc } = fakeContext([], "", [], new Map(), [chatgpt("cred_a")])
+  await plugin.setup(ctx)
+
+  assert.deepEqual(await listed(rpc), [["openai", "cred_a", "CRED_A", true, ["7d 100"]]])
+  const { windowLabel } = await import("./codex.js")
+  assert.equal(windowLabel(10800), "3h")
+  assert.equal(windowLabel(86400 * 30), "30d")
+})
+
+test("a ChatGPT refusal says why and is not asked again within five minutes", async (t) => {
+  answerCodex(t, 401)
+  const { ctx, rpc } = fakeContext([], "", [], new Map(), [chatgpt("cred_a")])
+  await plugin.setup(ctx)
+  codexRequests.length = 0
+
+  await rpc.usage({})
+  const { accounts } = await rpc.usage({})
+  assert.equal(accounts[0].error, "OpenAI answered with status 401")
+  assert.equal(codexRequests.length, 1)
+})
+
+test("a login that cannot be read is left out without hiding the others", async () => {
+  const openai = [
+    chatgpt("cred_u", { unreadable: true }),
+    chatgpt("cred_1", { email: "marc@a.com" }),
+    chatgpt("cred_2", { email: "marc@b.com" }),
+  ]
+  const { ctx, rpc } = fakeContext([], "", [login("solo")], new Map(), openai)
+  await plugin.setup(ctx)
+
+  const { accounts } = await rpc.usage({})
+  assert.deepEqual(accounts.map((account: any) => account.id), ["~/.claude-solo", "cred_1", "cred_2"])
+  assert.deepEqual(accounts.map((account: any) => account.name), ["solo", "marc", "marc"])
+})
+
+test("account_status adds a usage table under openai", async () => {
+  const { ctx, tools } = fakeContext([], "", [], new Map(), [chatgpt("cred_a", { email: "marc@example.com" })])
+  await plugin.setup(ctx)
+
+  const status = (await tools.get("account_status")!({})).content
+  assert.match(
+    status,
+    /\*\*openai\*\*\n\n- CRED_A \(`cred_a`\) · active\n\n\| Account \| 5h \| 7d \|\n\| --- \| --- \| --- \|\n\| \*\*marc\*\* \(active\) \| 12% · resets in 1h \| 31% · resets in 3d 2h \|/,
+  )
+})
+
+test("the usage RPC's switch activates a Codex account by id", async () => {
+  const { ctx, rpc, activated } = fakeContext([], "", [], new Map(), [chatgpt("cred_a"), chatgpt("cred_b")])
+  await plugin.setup(ctx)
+
+  assert.deepEqual(await rpc.switch({ account: "cred_b" }), { message: "Switched openai to CRED_B." })
+  assert.deepEqual(activated, ["cred_b"])
+  const { accounts } = await rpc.usage({})
+  assert.deepEqual(accounts.map((account: any) => [account.id, account.active]), [["cred_b", true], ["cred_a", false]])
 })

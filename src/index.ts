@@ -3,6 +3,7 @@ import { Rpc } from "@opencode/plugin/rpc"
 import type { Model } from "@opencode/schema/model"
 import { existsSync } from "node:fs"
 import { chatAccount } from "./chat.js"
+import { CODEX_METHODS, codexName, fetchCodexUsage } from "./codex.js"
 import { absolute, fetchUsage, login, Refusal, settle, span, type Usage } from "./usage.js"
 
 const DEFAULT_COOLDOWN_MS = 5 * 60_000
@@ -11,6 +12,7 @@ const DEFAULT_COOLDOWN_MS = 5 * 60_000
 const USAGE_TTL_MS = 5 * 60_000
 const RECHECK_MS = 60_000
 const CLAUDE_AGENT = "claude-agent"
+const OPENAI = "openai"
 
 // Called by the desktop pill in `gui/`, which names the RPC and its methods as plain strings.
 const AccountRpc = Rpc.define({
@@ -26,10 +28,13 @@ const AccountRpc = Rpc.define({
             items: {
               type: "object",
               properties: {
-                folder: { type: "string" },
+                // The folder of a claude-agent account, the credential of an openai one.
+                id: { type: "string" },
+                provider: { type: "string" },
                 name: { type: "string" },
                 pinned: { type: "boolean" },
                 chat: { type: "boolean" },
+                active: { type: "boolean" },
                 fetchedAt: { type: "number" },
                 error: { type: "string" },
                 limits: {
@@ -41,7 +46,7 @@ const AccountRpc = Rpc.define({
                   },
                 },
               },
-              required: ["folder", "name", "pinned", "chat", "limits"],
+              required: ["id", "provider", "name", "pinned", "chat", "active", "limits"],
             },
           },
         },
@@ -200,18 +205,18 @@ export default Plugin.define({
     // The last answer and the last failure are kept in storage, which every project folder's copy of the plugin
     // shares: an account whose usage cannot be read still shows what is known of it, next to the reason why it is
     // not current, and a refusal holds all of them back.
-    const usageOf = async (folder: string) => {
-      const key = `usage:${folder}`
-      let usage = (await ctx.storage.get(key)) as unknown as Usage | undefined
-      let failure = (await ctx.storage.get(`failed:${folder}`)) as unknown as Failure | undefined
+    // `key` is a claude-agent folder or an openai credential id.
+    const usageOf = async (key: string, load: () => Promise<Usage>) => {
+      let usage = (await ctx.storage.get(`usage:${key}`)) as unknown as Usage | undefined
+      let failure = (await ctx.storage.get(`failed:${key}`)) as unknown as Failure | undefined
       if (Date.now() >= Math.max((usage?.fetchedAt ?? 0) + USAGE_TTL_MS, failure?.until ?? 0)) {
-        await fetchUsage(folder).then(
-          (fresh) => ctx.storage.set(key, (usage = fresh)),
+        await load().then(
+          (fresh) => ctx.storage.set(`usage:${key}`, (usage = fresh)),
           (error: unknown) => {
-            // Only an answer from Anthropic counts against its limit: a missing login or network is soon looked at again.
+            // Only an answer from the provider counts against its limit: a missing login or network is soon looked at again.
             const wait = error instanceof Refusal ? Math.max(USAGE_TTL_MS, error.retryAfterMs) : RECHECK_MS
             failure = { at: Date.now(), until: Date.now() + wait, reason: error instanceof Error ? error.message : String(error) }
-            return ctx.storage.set(`failed:${folder}`, failure)
+            return ctx.storage.set(`failed:${key}`, failure)
           },
         )
       }
@@ -230,49 +235,88 @@ export default Plugin.define({
       return used === undefined ? undefined : (folders.find((folder) => absolute(folder) === used) ?? folders[0])
     }
 
-    // `chat` marks the account the given chat uses, or a new chat when none is given.
+    // ChatGPT sign-ins of the openai integration, the active one first. A login that cannot be read is left out.
+    const codexAccounts = async (integrations: Awaited<ReturnType<typeof ctx.integration.list>>["data"]) => {
+      const connections = integrations.find((integration) => integration.id === OPENAI)?.connections ?? []
+      const active = await ctx.integration.connection.active(OPENAI).catch(() => undefined)
+      const logins = await Promise.all(
+        connections.map(async (connection) => {
+          if (connection.type !== "credential" || connection.method !== "oauth") return []
+          const value = await ctx.integration.connection.resolve(connection).catch(() => undefined)
+          return value?.type === "oauth" && CODEX_METHODS.has(value.methodID) ? [{ connection, value }] : []
+        }),
+      )
+      const list = await Promise.all(
+        logins.flat().map(async ({ connection, value }) => ({
+          id: connection.id as string,
+          provider: OPENAI,
+          name: codexName(value.access, connection.label),
+          pinned: false,
+          chat: false,
+          active: active?.type === "credential" && active.id === connection.id,
+          ...(await usageOf(connection.id, () => fetchCodexUsage(connection.id, value))),
+        })),
+      )
+      return list.sort((a, b) => Number(b.active) - Number(a.active))
+    }
+
+    // claude-agent accounts, then openai ones. `chat` marks the claude-agent account the given chat uses, or a new chat
+    // when none is given.
     const accounts = async (sessionID?: string) => {
       const current = await currentPin()
       const chat = current ?? (await chatFolder(sessionID))
-      return Promise.all(
+      const claude = await Promise.all(
         folders.map(async (folder) => ({
-          folder,
+          id: folder,
+          provider: CLAUDE_AGENT,
           name: folderName(folder),
           pinned: folder === current,
           chat: folder === chat,
-          ...(await usageOf(folder)),
+          active: false,
+          ...(await usageOf(folder, () => fetchUsage(folder))),
         })),
       )
+      return [...claude, ...(await codexAccounts((await ctx.integration.list()).data))]
+    }
+
+    type Account = Awaited<ReturnType<typeof accounts>>[number]
+
+    // `mark` names what sets an account apart, such as "pinned". Accounts need not share their limits: a model's own
+    // window only exists on some plans.
+    const table = (list: Account[], mark: (account: Account) => string | undefined) => {
+      const now = Date.now()
+      const labels = [...new Set(list.flatMap((account) => account.usage?.limits.map((limit) => limit.label) ?? []))]
+      const rows = list.map((account) => {
+        const age = account.usage ? now - account.usage.fetchedAt : 0
+        const flag = mark(account)
+        return [
+          (flag ? `**${account.name}** (${flag})` : account.name) + (age > 2 * USAGE_TTL_MS ? ` · ${span(age)} ago` : ""),
+          ...labels.map((label) => {
+            const limit = account.usage?.limits.find((candidate) => candidate.label === label)
+            if (!limit) return "–"
+            return `${Math.round(limit.percent)}%${limit.resetsAt ? ` · resets in ${span(limit.resetsAt - now)}` : ""}`
+          }),
+        ]
+      })
+      const head = ["Account", ...labels]
+      const blocks = [[head, head.map(() => "---"), ...rows].map((cells) => `| ${cells.join(" | ")} |`).join("\n")]
+      const problems = list.flatMap((account) => (account.error ? [`- ⚠️ **${account.name}**: usage not updated – ${account.error}`] : []))
+      if (problems.length > 0) blocks.push(problems.join("\n"))
+      return blocks
     }
 
     // Markdown, because the chat renders the answer as such: plain line breaks would run together.
     const status = async (sessionID?: string) => {
       const blocks: string[] = []
       const list = await accounts(sessionID)
-      if (list.length > 0) {
-        const now = Date.now()
-        const current = list.find((account) => account.pinned)
-        const chat = !current && list.length > 1 ? list.find((account) => account.chat) : undefined
-        // Accounts need not share their limits: a model's own window only exists on some plans.
-        const labels = [...new Set(list.flatMap((account) => account.usage?.limits.map((limit) => limit.label) ?? []))]
-        const rows = list.map((account) => {
-          const age = account.usage ? now - account.usage.fetchedAt : 0
-          return [
-            (account.pinned ? `**${account.name}** (pinned)` : account.name) + (age > 2 * USAGE_TTL_MS ? ` · ${span(age)} ago` : ""),
-            ...labels.map((label) => {
-              const limit = account.usage?.limits.find((candidate) => candidate.label === label)
-              if (!limit) return "–"
-              return `${Math.round(limit.percent)}%${limit.resetsAt ? ` · resets in ${span(limit.resetsAt - now)}` : ""}`
-            }),
-          ]
-        })
-        const head = ["Account", ...labels]
+      const claude = list.filter((account) => account.provider === CLAUDE_AGENT)
+      if (claude.length > 0) {
+        const current = claude.find((account) => account.pinned)
+        const chat = !current && claude.length > 1 ? claude.find((account) => account.chat) : undefined
         blocks.push(
           `**${CLAUDE_AGENT}** · ${current ? `pinned to **${current.name}**` : "automatic, rotates on a usage limit"}${chat ? ` · this chat uses **${chat.name}**` : ""}`,
-          [head, head.map(() => "---"), ...rows].map((cells) => `| ${cells.join(" | ")} |`).join("\n"),
+          ...table(claude, (account) => (account.pinned ? "pinned" : undefined)),
         )
-        const problems = list.flatMap((account) => (account.error ? [`- ⚠️ **${account.name}**: usage not updated – ${account.error}`] : []))
-        if (problems.length > 0) blocks.push(problems.join("\n"))
       }
       const { data: integrations } = await ctx.integration.list()
       for (const integration of integrations) {
@@ -290,6 +334,8 @@ export default Plugin.define({
           return `- ${credential.label} (\`${credential.id}\`)${marks.length ? ` · ${marks.join(", ")}` : ""}`
         })
         blocks.push(`**${integration.id}**`, items.join("\n"))
+        const plans = list.filter((account) => account.provider === integration.id)
+        if (plans.length > 0) blocks.push(...table(plans, (account) => (account.active ? "active" : undefined)))
       }
       return blocks.length ? blocks.join("\n\n") : "No accounts found."
     }

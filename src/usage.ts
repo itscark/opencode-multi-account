@@ -60,15 +60,18 @@ export class Refusal extends Error {
   }
 }
 
-const asking = new Map<string, Promise<Usage>>()
+const asking = new Map<string, Promise<unknown>>()
 
 // Chats, windows and project folders ask at the same moment once the last answer is too old: they share one request
-// per account. Rejects with a reason that is shown to the user as it is.
-export const fetchUsage = (folder: string) => {
-  let answer = asking.get(folder)
-  if (!answer) asking.set(folder, (answer = ask(folder).finally(() => asking.delete(folder))))
+// per account.
+export const once = <T>(key: string, load: () => Promise<T>): Promise<T> => {
+  let answer = asking.get(key) as Promise<T> | undefined
+  if (!answer) asking.set(key, (answer = load().finally(() => asking.delete(key))))
   return answer
 }
+
+// Rejects with a reason that is shown to the user as it is.
+export const fetchUsage = (folder: string) => once(folder, () => ask(folder))
 
 const ask = async (folder: string): Promise<Usage> => {
   const oauth = await credentials(absolute(folder))
