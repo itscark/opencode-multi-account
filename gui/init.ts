@@ -112,10 +112,9 @@ export default plugin.defineWindow((ctx) => {
   const notice = (text: string) =>
     ui.row({ w: "full", gap: 6 }, [warning(), ui.text(text, { size: 11, color: "status-warning", wrap: true, grow: 1 })])
 
-  const heading = (title: string, badge: string | false, note: string | null, icon?: string) =>
+  const heading = (title: string, badge: string | false, note: string | null) =>
     ui.row({ w: "full", justify: "between", align: "center" }, [
       ui.row({ gap: 6, align: "center" }, [
-        icon ? ui.icon(icon, { size: 14 }) : null,
         ui.text(title, { size: 13, weight: "semibold" }),
         badge ? ui.badge({ text: badge, variant: "accent" }) : null,
       ]),
@@ -202,60 +201,90 @@ export default plugin.defineWindow((ctx) => {
       return view.Memo("menu", `${chatKey(directory, sessionId)}:${changed.Version()}`, () => {
         const accounts = usage.get(directory) ?? []
         const claude = accounts.filter((account) => account.provider === "claude-agent")
+        const openai = accounts.filter((account) => account.provider === "openai")
         const mine = chatAccount.get(chatKey(directory, sessionId))
-        const row = (account: string, children: (UiNode | null)[]) =>
+        const row = (account: Account) =>
           ui.col(
             {
-              key: account,
+              key: account.id,
               w: "full",
               pad: 8,
               gap: 8,
               radius: 6,
               hover: "surface-hover",
               cursor: "pointer",
-              onPress: () => void switchTo(account, directory, sessionId),
+              help: account.provider === "openai" ? "Click to use this login" : "Click to stay on this account",
+              onPress: () => void switchTo(account.id, directory, sessionId),
             },
-            children,
-          )
-        const problem = unanswered.get(directory)
-        // A plugin's own popover comes without a frame; this one matches the menus of the host's composer pills.
-        return ui.col({ w: 320, pad: 4, gap: 2, radius: 10, fill: "surface-1", shadow: "floating" }, [
-          problem ? ui.row({ w: "full", pad: 8 }, [notice(`Usage could not be loaded: ${problem}`)]) : null,
-          ...accounts.flatMap((account) => [
-            row(account.id, [
+            [
               heading(
                 account.name,
                 account.pinned ? "pinned" : account.id === mine ? "this chat" : account.active && "active",
                 account.usageURL ? "usage on chatgpt.com" : account.fetchedAt ? age(account.fetchedAt) : "no usage data",
-                logo(account),
               ),
               account.error ? notice(`Not updated: ${account.error}`) : null,
               ...account.limits.map(meter),
+            ],
+          )
+        // Its own row: a press inside the account's row would also switch to the account.
+        const usageLink = (account: Account) =>
+          account.usageURL
+            ? ui.row(
+                {
+                  key: `${account.id}:usage`,
+                  w: "full",
+                  px: 8,
+                  py: 6,
+                  radius: 6,
+                  hover: "surface-hover",
+                  cursor: "pointer",
+                  role: "link",
+                  onPress: () => {
+                    Popover.Close()
+                    System.OpenExternal(account.usageURL!)
+                  },
+                },
+                [ui.text("Manage usage on chatgpt.com ↗", { size: 12, color: "text-weak" })],
+              )
+            : null
+        // The provider's logo and name, and on the right what applies to all of its accounts.
+        const section = (key: string, title: string, aside: UiNode | null) =>
+          ui.row({ key, w: "full", px: 8, pt: 8, pb: 2, justify: "between", align: "center" }, [
+            ui.row({ gap: 6, align: "center" }, [
+              ui.icon(key, { size: 13, color: "text-weak" }),
+              ui.text(title, { size: 11, weight: "semibold", color: "text-weak" }),
             ]),
-            // Its own row: a press inside the account's row would also switch to the account.
-            account.usageURL
+            aside,
+          ])
+        // Claude's rotation: on unless an account is pinned, which clicking an account does.
+        const rotation =
+          claude.length < 2
+            ? null
+            : claude.some((account) => account.pinned)
               ? ui.row(
                   {
-                    key: `${account.id}:usage`,
-                    w: "full",
-                    px: 8,
-                    py: 6,
-                    radius: 6,
+                    key: "auto",
+                    px: 6,
+                    py: 2,
+                    radius: 4,
                     hover: "surface-hover",
                     cursor: "pointer",
-                    role: "link",
-                    onPress: () => {
-                      Popover.Close()
-                      System.OpenExternal(account.usageURL!)
-                    },
+                    role: "button",
+                    help: "Let the next Claude account take over at a usage limit",
+                    onPress: () => void switchTo("auto", directory, sessionId),
                   },
-                  [ui.text("Manage usage on chatgpt.com ↗", { size: 12, color: "text-weak" })],
+                  [ui.text("pinned · ↺ automatic", { size: 11, color: "text-weak" })],
                 )
-              : null,
-          ]),
-          claude.length > 1
-            ? row("auto", [heading("Automatic (Claude)", claude.every((account) => !account.pinned) && "active", "moves on at a usage limit")])
-            : null,
+              : ui.text("automatic ✓", { size: 11, color: "text-weaker", help: "The next Claude account takes over at a usage limit" })
+        const groups = [
+          claude.length > 0 ? [section("claude", "CLAUDE", rotation), ...claude.map(row)] : [],
+          openai.length > 0 ? [section("openai", "OPENAI", null), ...openai.flatMap((account) => [row(account), usageLink(account)])] : [],
+        ].filter((group) => group.length > 0)
+        const problem = unanswered.get(directory)
+        // A plugin's own popover comes without a frame; this one matches the menus of the host's composer pills.
+        return ui.col({ w: 340, pad: 6, gap: 4, radius: 10, fill: "surface-1", shadow: "floating" }, [
+          problem ? ui.row({ w: "full", pad: 8 }, [notice(`Usage could not be loaded: ${problem}`)]) : null,
+          ...groups.flatMap((group, index) => [index > 0 ? ui.divider({ key: `divider-${index}`, my: 4 }) : null, ...group]),
         ])
       })
     },
