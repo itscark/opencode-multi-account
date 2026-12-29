@@ -26,7 +26,8 @@ Claude and Codex run side by side. The pill above the composer should show at a 
 
 - Source: `GET https://chatgpt.com/backend-api/wham/usage`, the endpoint the Codex client polls. Undocumented. Headers `Authorization: Bearer <access>` and `ChatGPT-Account-Id: <account id>`.
 - Answer: `rate_limit.primary_window` and `rate_limit.secondary_window` (either may be null), each with `used_percent`, `limit_window_seconds`, `reset_at` (Unix seconds). The window length decides the label; Team plans have only a weekly window.
-- OpenCode stores a ChatGPT sign-in as an `oauth` credential with `methodID` `chatgpt-browser`, `chatgpt-headless` or `chatgpt-token-sharing`, `access`, `expires` and `metadata.accountID`. The plugin reads it with `ctx.integration.connection.resolve`.
+- OpenCode stores a Codex sign-in as an `oauth` credential with `methodID` `chatgpt-browser` or `chatgpt-headless`, `access`, `expires` and `metadata.accountID`. The plugin reads it with `ctx.integration.connection.resolve`.
+- "Sign in with ChatGPT" (`chatgpt-token-sharing`, found in the live check) has a token for `api.openai.com/v1/responses` only, no account id, and the email in `metadata.email`. OpenAI's docs forbid sending it to ChatGPT's `backend-api` and offer no usage API; apps link to `https://chatgpt.com/settings/usage`. Decided with the user: such a login is listed by its email with that link and gets no request.
 - The desktop app gives plugins no provider logos. The plugin ships its own SVGs in `gui/icons/`, drawn in one color (`currentColor`).
 
 ## Approaches

@@ -1,7 +1,10 @@
 import { once, Refusal, type Limit, type Usage } from "./usage.js"
 
-// The sign-in methods of OpenCode's openai integration that use a ChatGPT plan.
-export const CODEX_METHODS = new Set(["chatgpt-browser", "chatgpt-headless", "chatgpt-token-sharing"])
+// OpenCode's Codex sign-ins, whose token ChatGPT's usage endpoint takes.
+export const CODEX_METHODS = new Set(["chatgpt-browser", "chatgpt-headless"])
+// "Sign in with ChatGPT": its token is only for api.openai.com/v1/responses, and OpenAI offers no usage API for it.
+export const SHARED_METHOD = "chatgpt-token-sharing"
+export const USAGE_PAGE = "https://chatgpt.com/settings/usage"
 
 export type ChatGPTLogin = { access: string; expires: number; metadata?: Record<string, unknown> }
 
@@ -13,15 +16,17 @@ export const windowLabel = (seconds: number) => {
   return hours < 24 ? `${hours}h` : `${Math.round(hours / 24)}d`
 }
 
-// "marc" for marc@example.com in the access token, else the credential's label.
-export const codexName = (access: string, label: string) => {
-  try {
-    const claims = JSON.parse(Buffer.from(access.split(".")[1], "base64url").toString())
-    const email = claims["https://api.openai.com/profile"]?.email ?? claims.email
-    return typeof email === "string" && email.includes("@") ? email.split("@")[0] : label
-  } catch {
-    return label
+// "marc" for marc@example.com in the login's metadata ("Sign in with ChatGPT") or its access token (Codex), else the
+// credential's label.
+export const codexName = (login: ChatGPTLogin, label: string) => {
+  let email = login.metadata?.email
+  if (typeof email !== "string") {
+    try {
+      const claims = JSON.parse(Buffer.from(login.access.split(".")[1], "base64url").toString())
+      email = claims["https://api.openai.com/profile"]?.email ?? claims.email
+    } catch {}
   }
+  return typeof email === "string" && email.includes("@") ? email.split("@")[0] : label
 }
 
 const limit = (window: Window): Limit[] => {

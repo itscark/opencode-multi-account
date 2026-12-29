@@ -117,7 +117,7 @@ type OpenAILogin = {
 // A ChatGPT sign-in as OpenCode saves it.
 const chatgpt = (
   id: string,
-  options: { email?: string; expires?: number; method?: string; unreadable?: boolean } = {},
+  options: { email?: string; expires?: number; method?: string; unreadable?: boolean; metadata?: Record<string, unknown> } = {},
 ): OpenAILogin => ({
   connection: { type: "credential", id, label: id.toUpperCase(), method: "oauth" },
   value: {
@@ -126,7 +126,7 @@ const chatgpt = (
     access: jwt({ "https://api.openai.com/profile": { email: options.email } }),
     refresh: "r",
     expires: options.expires ?? Date.now() + HOUR,
-    metadata: { accountID: `acc-${id}` },
+    metadata: options.metadata ?? { accountID: `acc-${id}` },
   },
   unreadable: options.unreadable,
 })
@@ -840,4 +840,29 @@ test("the usage RPC's switch activates a Codex account by id", async () => {
   assert.deepEqual(activated, ["cred_b"])
   const { accounts } = await rpc.usage({})
   assert.deepEqual(accounts.map((account: any) => [account.id, account.active]), [["cred_b", true], ["cred_a", false]])
+})
+
+// A "Sign in with ChatGPT" login: its token only works for api.openai.com and carries no email, its metadata does.
+const shared = (id: string) =>
+  chatgpt(id, { method: "chatgpt-token-sharing", metadata: { clientID: "client", scopes: [], email: "marc@example.com" } })
+
+test("a Sign in with ChatGPT login is named by its email, points to ChatGPT's usage page and is not asked", async () => {
+  const { ctx, rpc } = fakeContext([], "", [], new Map(), [shared("cred_s")])
+  await plugin.setup(ctx)
+  codexRequests.length = 0
+
+  const { accounts } = await rpc.usage({})
+  assert.deepEqual(
+    accounts.map((account: any) => [account.id, account.name, account.active, account.limits, account.error, account.usageURL]),
+    [["cred_s", "marc", true, [], undefined, "https://chatgpt.com/settings/usage"]],
+  )
+  assert.equal(codexRequests.length, 0)
+})
+
+test("account_status points a Sign in with ChatGPT login to ChatGPT's usage page", async () => {
+  const { ctx, tools } = fakeContext([], "", [], new Map(), [shared("cred_s")])
+  await plugin.setup(ctx)
+
+  const status = (await tools.get("account_status")!({})).content
+  assert.match(status, /\| \*\*marc\*\* \(active\) \|\n\n- \*\*marc\*\*: usage only at https:\/\/chatgpt\.com\/settings\/usage$/)
 })

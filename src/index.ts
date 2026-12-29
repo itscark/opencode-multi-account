@@ -3,7 +3,7 @@ import { Rpc } from "@opencode/plugin/rpc"
 import type { Model } from "@opencode/schema/model"
 import { existsSync } from "node:fs"
 import { chatAccount } from "./chat.js"
-import { CODEX_METHODS, codexName, fetchCodexUsage } from "./codex.js"
+import { CODEX_METHODS, codexName, fetchCodexUsage, SHARED_METHOD, USAGE_PAGE } from "./codex.js"
 import { absolute, fetchUsage, login, Refusal, settle, span, type Usage } from "./usage.js"
 
 const DEFAULT_COOLDOWN_MS = 5 * 60_000
@@ -35,6 +35,8 @@ const AccountRpc = Rpc.define({
                 pinned: { type: "boolean" },
                 chat: { type: "boolean" },
                 active: { type: "boolean" },
+                // Where the account's usage can be seen instead, when the plugin cannot read it.
+                usageURL: { type: "string" },
                 fetchedAt: { type: "number" },
                 error: { type: "string" },
                 limits: {
@@ -243,18 +245,21 @@ export default Plugin.define({
         connections.map(async (connection) => {
           if (connection.type !== "credential" || connection.method !== "oauth") return []
           const value = await ctx.integration.connection.resolve(connection).catch(() => undefined)
-          return value?.type === "oauth" && CODEX_METHODS.has(value.methodID) ? [{ connection, value }] : []
+          if (value?.type !== "oauth" || !(CODEX_METHODS.has(value.methodID) || value.methodID === SHARED_METHOD)) return []
+          return [{ connection, value }]
         }),
       )
       const list = await Promise.all(
         logins.flat().map(async ({ connection, value }) => ({
           id: connection.id as string,
           provider: OPENAI,
-          name: codexName(value.access, connection.label),
+          name: codexName(value, connection.label),
           pinned: false,
           chat: false,
           active: active?.type === "credential" && active.id === connection.id,
-          ...(await usageOf(connection.id, () => fetchCodexUsage(connection.id, value))),
+          ...(value.methodID === SHARED_METHOD
+            ? { usage: undefined, error: undefined, usageURL: USAGE_PAGE }
+            : { ...(await usageOf(connection.id, () => fetchCodexUsage(connection.id, value))), usageURL: undefined }),
         })),
       )
       return list.sort((a, b) => Number(b.active) - Number(a.active))
@@ -302,6 +307,10 @@ export default Plugin.define({
       const blocks = [[head, head.map(() => "---"), ...rows].map((cells) => `| ${cells.join(" | ")} |`).join("\n")]
       const problems = list.flatMap((account) => (account.error ? [`- ⚠️ **${account.name}**: usage not updated – ${account.error}`] : []))
       if (problems.length > 0) blocks.push(problems.join("\n"))
+      const elsewhere = list.flatMap((account) =>
+        "usageURL" in account && account.usageURL ? [`- **${account.name}**: usage only at ${account.usageURL}`] : [],
+      )
+      if (elsewhere.length > 0) blocks.push(elsewhere.join("\n"))
       return blocks
     }
 

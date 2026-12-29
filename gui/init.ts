@@ -5,7 +5,8 @@ type Limit = { label: string; percent: number; resetsAt?: number }
 // `id` is a claude-agent folder or an openai credential. `chat` marks the claude-agent account the chat asked for uses,
 // `active` the openai login every chat uses. `error` says why the limits are not current; they are then the last ones
 // known, or none.
-type Account = { id: string; provider: string; active: boolean; name: string; pinned: boolean; chat: boolean; fetchedAt?: number; error?: string; limits: Limit[] }
+// `usageURL` is where an account's usage can be seen when the plugin cannot read it ("Sign in with ChatGPT").
+type Account = { id: string; provider: string; active: boolean; usageURL?: string; name: string; pinned: boolean; chat: boolean; fetchedAt?: number; error?: string; limits: Limit[] }
 
 const RPC = "multi-account"
 const MINUTE = 60_000
@@ -24,6 +25,7 @@ export default plugin.defineWindow((ctx) => {
   const Server = ctx.GetService("Server")
   const Sessions = ctx.GetService("Sessions")
   const Popover = ctx.GetService("Popover")
+  const System = ctx.GetService("System")
   const I18n = ctx.GetService("I18n")
   const changed = ctx.CreateSignal()
   // Keyed by project folder: each has its own provider config and its own copy of the server plugin, pin included.
@@ -129,7 +131,9 @@ export default plugin.defineWindow((ctx) => {
     const strong = mine || account.active
     const help = account.error
       ? `Not updated: ${account.error}`
-      : mine
+      : account.usageURL
+        ? "Usage only on chatgpt.com"
+        : mine
         ? "This chat uses this account"
         : account.active
           ? "OpenAI models use this login"
@@ -217,18 +221,38 @@ export default plugin.defineWindow((ctx) => {
         // A plugin's own popover comes without a frame; this one matches the menus of the host's composer pills.
         return ui.col({ w: 320, pad: 4, gap: 2, radius: 10, fill: "surface-1", shadow: "floating" }, [
           problem ? ui.row({ w: "full", pad: 8 }, [notice(`Usage could not be loaded: ${problem}`)]) : null,
-          ...accounts.map((account) =>
+          ...accounts.flatMap((account) => [
             row(account.id, [
               heading(
                 account.name,
                 account.pinned ? "pinned" : account.id === mine ? "this chat" : account.active && "active",
-                account.fetchedAt ? age(account.fetchedAt) : "no usage data",
+                account.usageURL ? "usage on chatgpt.com" : account.fetchedAt ? age(account.fetchedAt) : "no usage data",
                 logo(account),
               ),
               account.error ? notice(`Not updated: ${account.error}`) : null,
               ...account.limits.map(meter),
             ]),
-          ),
+            // Its own row: a press inside the account's row would also switch to the account.
+            account.usageURL
+              ? ui.row(
+                  {
+                    key: `${account.id}:usage`,
+                    w: "full",
+                    px: 8,
+                    py: 6,
+                    radius: 6,
+                    hover: "surface-hover",
+                    cursor: "pointer",
+                    role: "link",
+                    onPress: () => {
+                      Popover.Close()
+                      System.OpenExternal(account.usageURL!)
+                    },
+                  },
+                  [ui.text("Manage usage on chatgpt.com ↗", { size: 12, color: "text-weak" })],
+                )
+              : null,
+          ]),
           claude.length > 1
             ? row("auto", [heading("Automatic (Claude)", claude.every((account) => !account.pinned) && "active", "moves on at a usage limit")])
             : null,
