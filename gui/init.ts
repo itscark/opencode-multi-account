@@ -218,9 +218,12 @@ export default plugin.defineWindow((ctx) => {
               radius: 6,
               // The pinned Claude account and the active OpenAI login are not clickable: a click would change nothing.
               ...(spent
-                ? { opacity: 0.6, help: `Limit reached${spent.resetsAt ? `, ${resets(spent.resetsAt)}` : ""}` }
+                ? { opacity: 0.6, cursor: "not-allowed", help: `Limit reached${spent.resetsAt ? `, ${resets(spent.resetsAt)}` : ""}` }
                 : account.pinned || account.active
-                  ? { help: account.provider === "openai" ? "OpenAI models use this login" : "Claude models stay on this account" }
+                  ? {
+                      cursor: "not-allowed",
+                      help: account.provider === "openai" ? "OpenAI models use this login" : "Claude models stay on this account",
+                    }
                   : {
                     hover: "surface-hover",
                     cursor: "pointer",
