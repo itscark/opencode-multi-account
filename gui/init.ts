@@ -217,6 +217,8 @@ export default plugin.defineWindow((ctx) => {
         const claude = accounts.filter((account) => account.provider === "claude-agent")
         const openai = accounts.filter((account) => account.provider === "openai")
         const mine = mineOf(accounts, directory, sessionId)
+        // Only the chat's provider can be switched here; with its model unknown, every provider can.
+        const locked = (accountProvider: string) => provider !== undefined && accountProvider !== provider
         const row = (account: Account) => {
           const spent = full(account)
           return ui.col(
@@ -229,7 +231,9 @@ export default plugin.defineWindow((ctx) => {
               // The pinned Claude account and the active OpenAI login are not clickable: a click would change nothing.
               ...(spent
                 ? { opacity: 0.6, cursor: "not-allowed", help: `Limit reached${spent.resetsAt ? `, ${resets(spent.resetsAt)}` : ""}` }
-                : account.pinned || account.active
+                : locked(account.provider)
+                  ? { help: "This chat uses another provider's model" }
+                  : account.pinned || account.active
                   ? {
                       help: account.provider === "openai" ? "OpenAI models use this login" : "Claude models stay on this account",
                     }
@@ -295,7 +299,9 @@ export default plugin.defineWindow((ctx) => {
           claude.length < 2
             ? null
             : claude.some((account) => account.pinned)
-              ? ui.row(
+              ? locked("claude-agent")
+                ? ui.text("pinned", { size: 11, color: "text-weaker", help: "This chat uses another provider's model" })
+                : ui.row(
                   {
                     key: "auto",
                     px: 6,
