@@ -874,3 +874,12 @@ test("a login renamed in OpenCode keeps the name it was given", async () => {
 
   assert.deepEqual((await rpc.usage({})).accounts.map((account: any) => account.name), ["Sandra", "marc"])
 })
+
+test("the usage RPC sends no field without a value, as OpenCode refuses those against its schema", async () => {
+  const { ctx, rpc } = fakeContext([], "", [login("full")], new Map(), [chatgpt("cred_a"), shared("cred_s")])
+  await plugin.setup(ctx)
+
+  for (const account of (await rpc.usage({})).accounts) {
+    for (const [key, value] of Object.entries(account)) assert.notEqual(value, undefined, `${account.id}.${key}`)
+  }
+})

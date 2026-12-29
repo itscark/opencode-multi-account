@@ -122,9 +122,9 @@ export default plugin.defineWindow((ctx) => {
       note ? ui.text(note, { size: 11, color: "text-weaker" }) : null,
     ])
 
-  // "✳ work ◔ 7d 52%": the provider's logo, the name, and the fullest limit as a ring and a figure, both in the color of
-  // its level. Usage that could not be loaded shows a warning in the ring's place, and what was last known loses its
-  // color. The name of the account the chat uses, and of the active openai login, stands out.
+  // "✳ work 7d 52%": the provider's logo, the name, and the fullest limit with its figure in the color of its level.
+  // Usage that could not be loaded adds a warning, and what was last known loses its color. The name of the account the
+  // chat uses, and of the active openai login, stands out.
   const chip = (account: Account, mine: boolean) => {
     const top = fullest(account)
     const color = top && !account.error ? (`status-${level(top.percent)}` as const) : "text-weaker"
@@ -141,7 +141,7 @@ export default plugin.defineWindow((ctx) => {
     return ui.row({ key: account.id, gap: 6, align: "center", help }, [
       ui.icon(logo(account), { size: 14, color: strong ? "text-strong" : "text-weak" }),
       ui.text(account.name, { size: 13, color: strong ? "text-strong" : "text-weak" }),
-      account.error ? warning() : top ? ui.progressCircle({ percentage: top.percent, progress: color }) : null,
+      account.error ? warning() : null,
       top ? ui.text(top.label, { size: 13, color: "text-weaker" }) : null,
       top ? ui.text(`${Math.round(top.percent)}%`, { size: 13, tabular: true, color }) : null,
     ])

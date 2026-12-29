@@ -257,9 +257,10 @@ export default Plugin.define({
           pinned: false,
           chat: false,
           active: active?.type === "credential" && active.id === connection.id,
+          // A key without a value fails the RPC's output schema, so `usageURL` is left out rather than undefined.
           ...(value.methodID === SHARED_METHOD
             ? { usage: undefined, error: undefined, usageURL: USAGE_PAGE }
-            : { ...(await usageOf(connection.id, () => fetchCodexUsage(connection.id, value))), usageURL: undefined }),
+            : await usageOf(connection.id, () => fetchCodexUsage(connection.id, value))),
         })),
       )
       return list.sort((a, b) => Number(b.active) - Number(a.active))
