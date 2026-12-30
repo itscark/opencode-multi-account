@@ -177,9 +177,12 @@ export default plugin.defineWindow((ctx) => {
         ui.row(
           {
             key,
-            h: 32,
+            minH: 32,
             px: 10,
+            py: 6,
             gap: 14,
+            wrap: true,
+            shrink: true,
             align: "center",
             radius: 8,
             fill: "surface-1",
